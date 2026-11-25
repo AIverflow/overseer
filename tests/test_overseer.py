@@ -236,6 +236,45 @@ class ClaudeJobs(unittest.TestCase):
         self.session("bg", "cccc-x", started=1000, transcript=True, jobId="cccc0001")
         self.assertEqual(list(self.rows()), [stale])
 
+    def transcript_file(self, sid, *lines):
+        with open(f"{self.dir}/projects/p/{sid}.jsonl", "w") as f:
+            f.write("".join(lines))
+
+    def test_shell_status_after_a_finished_turn_is_not_busy(self):
+        # the CLI leaves status "shell" behind when a turn ends right after a Bash call: the transcript's last
+        # event is the end of that turn, stamped after the status, so the session is idle whatever the file says
+        at = datetime.fromtimestamp(6000, timezone.utc).isoformat()
+        sid = "eeee-x"
+        pid = self.session("interactive", sid, status="shell", statusUpdatedAt=5_000_000)
+        self.transcript_file(sid, '{"type":"assistant","message":{"model":"claude-opus-5-5","content":[]}}\n',
+                             f'{{"type":"system","subtype":"turn_duration","timestamp":"{at}"}}\n')
+        row = self.rows()[pid]
+        self.assertFalse(row.busy)
+        self.assertEqual((row.model, row.note), ("opus-5-5", ""))
+
+    def test_a_prompt_sent_after_the_turn_ended_is_busy(self):
+        at = datetime.fromtimestamp(5000, timezone.utc).isoformat()
+        sid = "ffff-x"
+        pid = self.session("interactive", sid, status="busy", statusUpdatedAt=6_000_000)
+        self.transcript_file(sid, f'{{"type":"system","subtype":"away_summary","timestamp":"{at}"}}\n')
+        self.assertTrue(self.rows()[pid].busy)  # the status is newer than that end: a new turn is running
+
+    def test_a_bash_call_in_flight_is_busy(self):
+        sid = "gggg-x"
+        pid = self.session("interactive", sid, status="shell", statusUpdatedAt=5_000_000)
+        self.transcript_file(sid, '{"type":"assistant","message":{"model":"claude-opus-5-5","content":'
+                                  '[{"type":"tool_use","name":"Bash","input":{}}]}}\n')
+        self.assertTrue(self.rows()[pid].busy)  # the last event is that call, not the end of a turn
+
+    def test_a_local_command_keeps_the_idle_age(self):
+        # /status sends nothing to the model but bumps statusUpdatedAt
+        at = datetime.fromtimestamp(5000, timezone.utc).isoformat()
+        sid = "hhhh-x"
+        pid = self.session("interactive", sid, statusUpdatedAt=9_000_000)
+        self.transcript_file(sid, f'{{"type":"assistant","timestamp":"{at}",'
+                                  '"message":{"model":"claude-opus-5-5","content":[]}}\n')
+        self.assertEqual(self.rows()[pid].since, 5000)
+
     def daemon(self, counts, attaches):
         """roster.json with {job id: message count}, and attach-journal entries [(console pid, epoch, count)]."""
         os.makedirs(f"{self.dir}/daemon/attach-journal")

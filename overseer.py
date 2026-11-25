@@ -131,7 +131,8 @@ class Row:
 
 # ---------------------------------------------------------------- Claude
 def claude_transcript(session_id):
-    """(model, context tokens, prompts, last error) of the last real assistant message ("", None, None, None)."""
+    """(model, context tokens, prompts, last error, epoch the last turn ended, epoch of the last reply) of a
+    session ("", None, None, None, None, None)."""
     for path in glob.glob(f"{CLAUDE_DIR}/projects/*/{session_id}.jsonl"):
         try:
             with open(path, "rb") as f:
@@ -149,8 +150,42 @@ def claude_transcript(session_id):
                 break
         if models or ctx:
             return ((models[-1] if models else ""), ctx, count_lines(path, b'"type":"user"', claude_prompt),
-                    claude_error(tail))
-    return "", None, None, None
+                    claude_error(tail), claude_turn_end(tail), claude_last_reply(tail))
+    return "", None, None, None, None, None
+
+
+def claude_last_reply(tail):
+    """Epoch of the last model reply on the main thread in a transcript tail, else None."""
+    for line in reversed(tail.splitlines()):
+        if '"assistant"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+            if d.get("type") != "assistant" or d.get("isSidechain") or d["message"].get("model") == "<synthetic>":
+                continue
+            return datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return None
+
+
+def claude_turn_end(tail):
+    """Epoch of the end of the last turn in a transcript tail, when that end is the very last event written
+    (a "turn_duration" or "away_summary" line on the main thread), else None."""
+    for line in reversed(tail.splitlines()):
+        try:
+            d = json.loads(line)
+        except ValueError:  # the last line is often half-written: read the one before
+            continue
+        if d.get("type") == "data-flow-records":  # side-channel telemetry, never a session event
+            continue
+        if d.get("type") != "system" or d.get("subtype") not in ("turn_duration", "away_summary"):
+            return None
+        try:
+            return datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, ValueError, TypeError):
+            return None
+    return None
 
 
 _TRANSCRIPT_START = {}  # session id -> epoch of its first transcript line (never changes, so cached)
@@ -259,12 +294,18 @@ def claude_rows():
             kind = "claude-desktop"
             title, model = desktop_title(d.get("sessionId", ""))
             name = title or name
-        tmodel, ctx, turns, err = claude_transcript(d.get("sessionId", ""))
+        tmodel, ctx, turns, err, ended, replied = claude_transcript(d.get("sessionId", ""))
         if mode == "bg" and not (tmodel or ctx or turns):  # a spare worker nobody uses yet
             continue
         # a new session in a running CLI (/clear...) starts later than the process
         started = max(d["startedAt"] / 1000, claude_session_start(d.get("sessionId", "")) or 0)
-        row = Row(kind, name, cwd, pid, d.get("status") in ("busy", "shell"), ts, d.get("status", ""),
+        # the CLI sometimes leaves "busy"/"shell" behind when a turn ends right after a Bash call: a turn end
+        # stamped after the status means nothing has run since, so the session is idle whatever the file says
+        busy = d.get("status") in ("busy", "shell") and not (ended and ended > ts)
+        # local commands (/status...) bump the status date without calling the model: an idle age counts from
+        # the last reply
+        since = min(ts, replied) if replied and not busy else ts
+        row = Row(kind, name, cwd, pid, busy, since, d.get("status", "") if busy else "",
                   model or tmodel, ctx=ctx, started=started, turns=turns, error=err,
                   # permission prompt, question, open dialog...
                   waiting=d.get("waitingFor") or "input" if d.get("status") == "waiting" else "")
@@ -1292,6 +1333,9 @@ def run_gui(args):
     gi.require_version("Gdk", "3.0")
     from gi.repository import Gdk, GLib, Gtk
 
+    if Gdk.Screen.get_default() is None:
+        raise SystemExit("overseer: no display found (DISPLAY / WAYLAND_DISPLAY not set or not reachable).\n"
+                         "Run it from your desktop session, or use --list for text output.")
     Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
     css = Gtk.CssProvider()
     css.load_from_data(CSS)
