@@ -9,6 +9,8 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import ClassVar
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import overseer
@@ -365,6 +367,561 @@ class ProcTable(unittest.TestCase):
             self.assertIs(overseer.procs(), first)
         self.assertIsNone(overseer._PROCS)
         self.assertIsNot(overseer.procs(), first)
+
+
+class HermesSessions(unittest.TestCase):
+    """Which processes are Hermes CLI sessions, and which session each one works on."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "state.db")
+        t = self.t = 1_000_000.0
+        con = sqlite3.connect(self.db)  # the real schema has no `created_source` column
+        con.execute("CREATE TABLE sessions (id TEXT, source TEXT, started_at REAL, cwd TEXT, title TEXT, "
+                    "model TEXT, model_config TEXT)")
+        con.execute("CREATE TABLE messages (session_id TEXT, timestamp REAL, role TEXT, tool_calls TEXT)")
+        for sid, source, cwd, born in (("cli1", "cli", "/w", t),
+                                       ("cli2", "cli", "/w", t + 600),
+                                       ("cron1", "cron", None, t)):
+            con.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?,NULL)", (sid, source, born, cwd, sid, "m"))
+            con.execute("INSERT INTO messages VALUES (?,?,'user',NULL)", (sid, born + 5))
+        con.commit()
+        con.close()
+
+    def test_launcher_styles(self):
+        self.assertTrue(overseer.hermes_launcher([b"/p/venv/bin/python", b"/p/venv/bin/hermes"]))
+        self.assertTrue(overseer.hermes_launcher([b"/p/venv/bin/python", b"-m", b"hermes_cli.main"]))
+        self.assertFalse(overseer.hermes_launcher([b"/p/venv/bin/python", b"/p/venv/bin/hermes-agent"]))
+
+    def test_a_missing_column_does_not_hide_the_sessions(self):
+        self.assertEqual(overseer.hermes_assign(self.db, [(42, self.t + 1, "/w")]), {42: "cli1"})
+
+    def test_two_clis_in_one_folder_take_their_own_session(self):
+        self.assertEqual(overseer.hermes_assign(self.db, [(1, self.t + 1, "/w"), (2, self.t + 601, "/w")]),
+                         {1: "cli1", 2: "cli2"})
+
+    def test_cron_sessions_are_not_a_terminal(self):
+        self.assertNotIn("cron1", overseer.hermes_assign(self.db, [(7, self.t + 1, "/elsewhere")]).values())
+
+
+class Wayland(unittest.TestCase):
+    """Session detection, the XWayland re-exec, and the window raiser: no display server is touched."""
+
+    ENV: ClassVar[dict] = {"XDG_CURRENT_DESKTOP": "ubuntu:GNOME", "XDG_SESSION_TYPE": "wayland",
+                           "WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        Path(self.tmp.name, "X0").touch()  # the X socket of DISPLAY=:0
+        patches = [mock.patch.dict(os.environ, self.ENV, clear=True),
+                   mock.patch.object(overseer, "X11_SOCKETS", (self.tmp.name,)),
+                   mock.patch.object(overseer, "ancestors", lambda pid: [pid, pid + 1])]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_display_names(self):
+        self.assertTrue(overseer.display_is_x11(":0"))
+        self.assertTrue(overseer.display_is_x11(":10.0"))
+        self.assertFalse(overseer.display_is_x11("wayland-0"))
+        self.assertFalse(overseer.display_is_x11(""))
+
+    def test_compositor(self):
+        self.assertEqual(overseer.compositor(), "gnome")
+        with mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "KDE"}):
+            self.assertEqual(overseer.compositor(), "kde")
+        with mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "", "SWAYSOCK": "/run/s"}):
+            self.assertEqual(overseer.compositor(), "sway")
+        with mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "", "HYPRLAND_INSTANCE_SIGNATURE": "x"}):
+            self.assertEqual(overseer.compositor(), "hyprland")
+        with mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "X-Cinnamon"}):
+            self.assertEqual(overseer.compositor(), "")
+
+    def test_x11_display(self):
+        self.assertEqual(overseer.x11_display(), ":0")
+        with mock.patch.dict(os.environ, {"DISPLAY": ":7"}):
+            self.assertIsNone(overseer.x11_display())  # no socket for :7
+        with mock.patch.dict(os.environ, {"DISPLAY": ""}):
+            self.assertIsNone(overseer.x11_display())
+
+    def test_use_xwayland_reexecs_once(self):
+        with mock.patch.object(overseer.os, "execve") as ex:
+            overseer.use_xwayland()
+        ex.assert_called_once()
+        executable, argv, env = ex.call_args[0]
+        self.assertEqual((executable, argv[1:]), (sys.executable, sys.argv))  # same command, new backend
+        self.assertEqual(env["GDK_BACKEND"], "x11")
+        self.assertEqual(env[overseer.XWAYLAND_MARK], "1")
+
+    def test_use_xwayland_leaves_x11_and_the_opting_out_alone(self):
+        cases = [{"XDG_SESSION_TYPE": "x11", "WAYLAND_DISPLAY": ""},  # plain X11 session
+                 {"OVERSEER_BACKEND": "wayland"},  # asked to stay on Wayland
+                 {"GDK_BACKEND": "wayland"},  # backend already chosen by hand
+                 {overseer.XWAYLAND_MARK: "1"}]  # already re-exec'd
+        for extra in cases:
+            with mock.patch.dict(os.environ, extra), mock.patch.object(overseer.os, "execve") as ex:
+                overseer.use_xwayland()
+            ex.assert_not_called()
+        with mock.patch.dict(os.environ, {"DISPLAY": ":7"}), mock.patch.object(overseer.os, "execve") as ex:
+            overseer.use_xwayland()  # no XWayland: nothing to re-exec into
+        ex.assert_not_called()
+
+    def test_raise_asks_the_extension_when_it_is_there(self):
+        with mock.patch.object(overseer, "x11_display", lambda: None), \
+                mock.patch.object(overseer, "dbus_has", lambda service: True), \
+                mock.patch.object(overseer, "gdbus", lambda *a: "(false,)"):
+            self.assertEqual(overseer.raise_window(1).status, "no window found")
+        with mock.patch.object(overseer, "x11_display", lambda: None), \
+                mock.patch.object(overseer, "dbus_has", lambda service: True), \
+                mock.patch.object(overseer, "gdbus", lambda *a: "(true,)"):
+            self.assertEqual(overseer.raise_window(1).status, "ok (app window)")
+
+    def test_raise_says_what_to_install_without_the_extension(self):
+        with mock.patch.object(overseer, "x11_display", lambda: None), \
+                mock.patch.object(overseer, "dbus_has", lambda service: False), \
+                mock.patch.object(overseer, "extension_installed", lambda: False):
+            self.assertEqual(overseer.raise_window(1).status, "needs GNOME extension")
+        with mock.patch.object(overseer, "x11_display", lambda: None), \
+                mock.patch.object(overseer, "dbus_has", lambda service: False), \
+                mock.patch.object(overseer, "extension_installed", lambda: True):
+            self.assertEqual(overseer.raise_window(1).status, "extension: log out")  # installed, not loaded
+        with mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "X-Cinnamon"}), \
+                mock.patch.object(overseer, "x11_display", lambda: None):
+            self.assertEqual(overseer.raise_window(1).status, "no focus helper")
+
+    def test_raise_names_the_window_to_a_known_extension(self):
+        # One process can own several windows (every GNOME Terminal window, a single-instance kitty):
+        # the extension needs the window, and it is the only side that can count them.
+        with mock.patch.object(overseer, "x11_display", lambda: None), \
+                mock.patch.object(overseer, "dbus_has", lambda service: True), \
+                mock.patch.object(overseer, "gdbus", mock.Mock(return_value="(true, 1, 3)")) as call:
+            self.assertEqual(overseer.raise_window(1, "hermes", 1).status, "ok (win 2/3)")
+        self.assertEqual(call.call_args[0][-3:], ("1", "hermes", "1"))
+        self.assertTrue(call.call_args[0][2].endswith("ActivateByPid"))
+
+    def test_an_extension_from_before_the_window_arguments_still_raises(self):
+        gdbus = mock.Mock(side_effect=[None, "(true,)"])
+        with mock.patch.object(overseer, "x11_display", lambda: None), \
+                mock.patch.object(overseer, "dbus_has", lambda service: True), \
+                mock.patch.object(overseer, "gdbus", gdbus):
+            self.assertEqual(overseer.raise_window(1).status, "ok (app window)")
+        # The window arguments are tried first; one pid in and one boolean out is what an older extension
+        # knows, and it is asked only once the first call came back empty.
+        self.assertEqual([c[0][-1] for c in gdbus.call_args_list], ["-1", "1"])
+
+    def test_statuses_fit_the_title_bar(self):
+        # The title bar shows ~22 characters: a longer status would be cut in the middle of a word.
+        for text in [*overseer.STATUS_HELP, "no window found", "ok (app window)", "ok (kitty tab)"]:
+            self.assertLessEqual(len(text), 22, text)
+        self.assertTrue(all(len(v) > len(k) for k, v in overseer.STATUS_HELP.items()))  # the tooltip says more
+
+    def test_the_extension_is_found_under_either_name(self):
+        # The name changed with version 2: a board and an extension installed at different times still
+        # have to meet, so both are asked for in the same order every time.
+        with mock.patch.object(overseer, "dbus_has", lambda service: True):
+            self.assertEqual(overseer.focus_service(), overseer.FOCUS_SERVICES[0])
+        with mock.patch.object(overseer, "dbus_has", lambda service: service == "org.overseer.Focus"):
+            self.assertEqual(overseer.focus_service(), "org.overseer.Focus")  # the first version's name
+        with mock.patch.object(overseer, "dbus_has", lambda service: False):
+            self.assertEqual(overseer.focus_service(), "")
+
+    def test_an_extension_without_a_version_reads_as_one(self):
+        with mock.patch.object(overseer, "gdbus", lambda *a: None):
+            self.assertEqual(overseer.extension_api("org.overseer.Focus"), 0)  # installed before it existed
+        # The version method answers a `u`: gdbus prints the type, and this is what it really looks like.
+        with mock.patch.object(overseer, "gdbus", lambda *a: "(uint32 2,)"):
+            self.assertEqual(overseer.extension_api("io.github.aiverflow.OverseerFocus"), 2)
+
+    def test_the_window_list_comes_from_the_extension(self):
+        gdbus = mock.Mock(side_effect=["(uint32 2,)", "(3, ['hermes', 'zsh', 'hermes']) "])
+        with mock.patch.object(overseer, "dbus_has", lambda service: True), \
+                mock.patch.object(overseer, "gdbus", gdbus):
+            self.assertEqual(overseer.list_windows(225122), (3, ["hermes", "zsh", "hermes"]))
+        self.assertTrue(gdbus.call_args_list[1][0][2].endswith("ListWindows"))
+
+    def test_no_window_list_from_an_older_extension(self):
+        with mock.patch.object(overseer, "dbus_has", lambda service: True), \
+                mock.patch.object(overseer, "gdbus", lambda *a: None):
+            self.assertIsNone(overseer.list_windows(225122))  # the menu is simply not offered
+        with mock.patch.object(overseer, "dbus_has", lambda service: True), \
+                mock.patch.object(overseer, "gdbus", mock.Mock(side_effect=["(uint32 2,)", "(0, @as [])"])):
+            self.assertEqual(overseer.list_windows(225122), (0, []))  # gdbus marks an empty array
+
+    def test_raise_prefers_the_x_window(self):
+        with mock.patch.object(overseer, "x_window", lambda chain: "1234"), \
+                mock.patch.object(overseer.subprocess, "run") as run, \
+                mock.patch.object(overseer, "dbus_has", lambda service: True):
+            self.assertEqual(overseer.raise_window(1).status, "ok (app window)")
+        self.assertEqual(run.call_args[0][0], ["xdotool", "windowactivate", "1234"])
+
+
+KITTY_ENV = {b"KITTY_WINDOW_ID": b"7", b"KITTY_PID": b"4242",
+             b"KITTY_LISTEN_ON": b"unix:/tmp/kitty-4242"}
+
+
+def kitty_os_window(ident, title, pids=(900,)):
+    """One OS window of `kitty @ ls`: a tab `title` holding the kitty window `ident`, run by `pids`."""
+    return {"id": ident, "tabs": [{"id": ident, "title": title,
+                                   "windows": [{"id": ident, "pid": pids[0],
+                                                "foreground_processes": [{"pid": p} for p in pids]}]}]}
+
+
+class Gdbus(unittest.TestCase):
+    """An empty argument has to survive the call: gdbus drops it unless the options are ended with `--`."""
+
+    def call(self, stdout, returncode=0):
+        done = subprocess.CompletedProcess([], returncode, stdout, "")
+        with mock.patch.object(overseer.subprocess, "run", return_value=done) as run:
+            self.out = overseer.gdbus("org.overseer.Focus", "/org/overseer/Focus",
+                                      "org.overseer.Focus1.ActivateByPid", "1234", "", "-1")
+        return run.call_args[0][0]
+
+    def test_the_arguments_follow_the_end_of_the_options(self):
+        # Without the `--`, gdbus answers "Usage:" for the empty window hint of every non-kitty raise,
+        # which is why a click raised no window at all on Wayland.
+        argv = self.call("(true, 0, 1)\n")
+        self.assertEqual(argv[argv.index("--") + 1:], ["1234", "", "-1"])
+        self.assertEqual(self.out, "(true, 0, 1)")
+
+    def test_a_failing_call_is_none(self):
+        self.call("", returncode=1)
+        self.assertIsNone(self.out)
+
+    def test_an_integer_is_read_through_the_type_gdbus_prints(self):
+        # gdbus puts the D-Bus type in front of a 32- or 64-bit integer. Reading only "(2,)" made the
+        # version-2 extension answer version 0, so its window list was never asked for.
+        self.assertEqual(overseer.gdbus_int("(uint32 2,)"), 2)   # `u`, what Version answers
+        self.assertEqual(overseer.gdbus_int("(int64 1234,)"), 1234)  # `x`, what Konsole answers
+        self.assertEqual(overseer.gdbus_int("(2,)"), 2)         # what a test's mock used to say
+        self.assertEqual(overseer.gdbus_int("(int32 -1,)"), -1)
+        self.assertIsNone(overseer.gdbus_int("Usage:"))
+        self.assertIsNone(overseer.gdbus_int(None))
+
+
+class Kitty(unittest.TestCase):
+    """kitty remote control: it is the only terminal that knows which tab holds which process."""
+
+    def setUp(self):
+        patches = [mock.patch.object(overseer, "environ", lambda pid: KITTY_ENV),
+                   mock.patch.object(overseer, "ancestors", lambda pid: [pid, pid + 100]),
+                   mock.patch.object(overseer.shutil, "which", lambda tool: "/usr/bin/kitty"),
+                   mock.patch.object(overseer, "kitty_ls", lambda *a: [kitty_os_window(7, "hermes")])]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_inherited_window_id_selects_the_tab(self):
+        with mock.patch.object(overseer.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertEqual(overseer.focus_kitty(900), (4242, "ok (kitty tab)", 0, "hermes"))
+        self.assertEqual(run.call_args[0][0],
+                         ["/usr/bin/kitty", "@", "--to", "unix:/tmp/kitty-4242",
+                          "focus-window", "--match", "id:7"])
+
+    def test_a_moved_session_is_found_by_pid(self):
+        with mock.patch.object(overseer, "kitty_ls",
+                               lambda *a: [kitty_os_window(5, "gone", pids=(901,)),
+                                           kitty_os_window(9, "shell", pids=(1000,))]), \
+                mock.patch.object(overseer.subprocess, "run") as run:
+            run.side_effect = [mock.Mock(returncode=c) for c in (1, 1, 0)]
+            self.assertEqual(overseer.focus_kitty(900), (4242, "ok (kitty tab)", 1, "shell"))
+        self.assertEqual([c[0][0][-1] for c in run.call_args_list], ["id:7", "pid:900", "pid:1000"])
+
+    def test_the_os_window_is_found_before_the_tab_is_switched(self):
+        # kitty focuses the tab but cannot bring another of its own OS windows to the front: only the
+        # compositor can, and every OS window of one kitty process shares a pid, so it needs the ordinal.
+        tree = [kitty_os_window(1, "hermes", pids=(801,)), kitty_os_window(2, "theo@carb:~", pids=(802,)),
+                kitty_os_window(3, "tmux", pids=(803,)), kitty_os_window(4, "hermes", pids=(900,))]
+        with mock.patch.object(overseer, "kitty_ls", lambda *a: tree), \
+                mock.patch.object(overseer.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertEqual(overseer.focus_kitty(900), (4242, "ok (kitty tab)", 3, "hermes"))
+        self.assertEqual(run.call_args_list[0][0][0][-1], "id:7")  # ls first, then the tab
+
+    def test_not_in_kitty_and_kitty_without_remote_control(self):
+        with mock.patch.object(overseer, "environ", lambda pid: {}):
+            self.assertEqual(overseer.focus_kitty(900), (900, None, -1, ""))  # not in kitty: leave pid alone
+        with mock.patch.object(overseer, "environ", lambda pid: {b"KITTY_WINDOW_ID": b"7"}):
+            self.assertEqual(overseer.focus_kitty(900), (900, "needs kitty r-c", -1, ""))
+
+    def test_a_click_switches_the_tab_then_raises_the_window(self):
+        with mock.patch.object(overseer, "focus_herdr", lambda pid: (pid, None)), \
+                mock.patch.object(overseer, "focus_tmux", lambda pid: (pid, None)), \
+                mock.patch.object(overseer, "focus_kitty", lambda pid: (4242, "ok (kitty tab)", 3, "hermes")), \
+                mock.patch.object(overseer, "raise_window",
+                                  return_value=overseer.Raise("ok (app window)")) as raised:
+            self.assertEqual(overseer.focus_session(900).status, "ok (kitty tab)")
+        # the kitty process, not the session: that is its window, and the third of them at that
+        raised.assert_called_once_with(4242, "hermes", 3)
+
+    def test_a_tab_switched_but_window_unraised_says_so(self):
+        with mock.patch.object(overseer, "focus_herdr", lambda pid: (pid, None)), \
+                mock.patch.object(overseer, "focus_tmux", lambda pid: (pid, None)), \
+                mock.patch.object(overseer, "focus_kitty", lambda pid: (4242, "ok (kitty tab)", 3, "hermes")), \
+                mock.patch.object(overseer, "raise_window",
+                                  return_value=overseer.Raise("no window found")):
+            self.assertEqual(overseer.focus_session(900).status, "tab selected, no raise")
+
+    def test_kitty_without_remote_control_reports_instead_of_raising_alone(self):
+        with mock.patch.object(overseer, "focus_herdr", lambda pid: (pid, None)), \
+                mock.patch.object(overseer, "focus_tmux", lambda pid: (pid, None)), \
+                mock.patch.object(overseer, "focus_kitty", lambda pid: (4242, "needs kitty r-c", -1, "")), \
+                mock.patch.object(overseer, "raise_window") as raised:
+            self.assertEqual(overseer.focus_session(900).status, "needs kitty r-c")
+        raised.assert_called_once()  # the window still comes up front
+
+
+class GnomeTerminal(unittest.TestCase):
+    """GNOME Terminal keeps every tab inside one window: a click raises the window and cannot pick the tab."""
+
+    SCREEN: ClassVar[dict] = {b"GNOME_TERMINAL_SCREEN": b"/org/gnome/Terminal/screen/abc"}
+
+    def click(self, raised, env):
+        with mock.patch.object(overseer, "focus_herdr", lambda pid: (pid, None)), \
+                mock.patch.object(overseer, "focus_tmux", lambda pid: (pid, None)), \
+                mock.patch.object(overseer, "focus_kitty", lambda pid: (pid, None, -1, "")), \
+                mock.patch.object(overseer, "focus_konsole", lambda pid: "not in Konsole"), \
+                mock.patch.object(overseer, "environ", lambda pid: env), \
+                mock.patch.object(overseer, "raise_window", return_value=overseer.Raise(raised)):
+            return overseer.focus_session(900).status
+
+    def test_a_raised_window_is_not_reported_as_the_right_tab(self):
+        self.assertEqual(self.click("ok (app window)", self.SCREEN), "window only, no tab")
+
+    def test_the_window_that_came_up_is_named(self):
+        # Every GNOME Terminal window belongs to one server process: nothing says which one holds the
+        # session, so the click moves to the next window and the title bar says which one it got.
+        self.assertEqual(self.click("ok (win 2/2)", self.SCREEN), "win 2/2, no tab")
+
+    def test_a_failed_raise_keeps_its_own_message(self):
+        self.assertEqual(self.click("extension: log out", self.SCREEN), "extension: log out")
+
+    def test_another_terminal_keeps_the_plain_window_status(self):
+        self.assertEqual(self.click("ok (app window)", {}), "ok (app window)")
+
+    def test_a_multi_window_status_is_documented_for_its_tooltip(self):
+        self.assertEqual(overseer.window_only("ok (win 3/4)"), "win 3/4, no tab")
+        self.assertEqual(overseer.window_only("no window found"), "window only, no tab")
+
+
+class WindowChoice(unittest.TestCase):
+    """Which window of a multi-window terminal a click should raise.
+
+    One process owns every GNOME Terminal window and nothing outside says which one holds a session,
+    so the board remembers the window it found for each session and offers the next one on request.
+    """
+
+    def row(self, pid, started, name="s"):
+        return overseer.Row(kind="hermes", name=name, cwd="/w", pid=pid, busy=0, since=0, started=started)
+
+    def test_the_oldest_session_of_a_terminal_is_in_the_first_window(self):
+        old, new = self.row(10, 1000.0), self.row(11, 2000.0)  # two sessions, one terminal process
+        with mock.patch.object(overseer, "window_pid", lambda pid, table=None: 99):
+            self.assertEqual(overseer.window_guess([new, old], old), 0)  # creation order, not row order
+            self.assertEqual(overseer.window_guess([new, old], new), 1)
+
+    def test_a_session_in_another_terminal_is_not_counted(self):
+        mine, other = self.row(10, 1000.0), self.row(12, 500.0)
+        with mock.patch.object(overseer, "window_pid", lambda pid, table=None: 99 if pid == 10 else 98):
+            self.assertEqual(overseer.window_guess([other, mine], mine), 0)
+
+    def test_the_terminal_process_is_the_first_ancestor_with_another_tty(self):
+        table = {100: (1, 5, 0, b"hermes", b""),  # the session, on /dev/pts/5
+                 101: (100, 5, 0, b"bash", b""),  # its shell, same terminal
+                 102: (101, 0, 0, b"gnome-terminal-server", b""),  # the terminal itself: no tty
+                 1: (0, 0, 0, b"systemd", b"")}
+        with mock.patch.object(overseer, "procs", lambda: table), \
+                mock.patch.object(overseer, "ancestors", lambda pid: [100, 101, 102, 1]):
+            self.assertEqual(overseer.window_pid(100), 102)
+
+    def test_one_process_table_serves_the_whole_board(self):
+        # window_pid() scans /proc when it has no table to read: a click on ten sessions used to scan it
+        # eleven times. The click reads one table and hands it to every call.
+        rows = [self.row(pid, 1000.0 * pid) for pid in (10, 11, 12, 13)]
+        seen = []
+
+        def table():
+            seen.append(1)
+            return {}
+
+        with mock.patch.object(overseer, "proc_table", table), \
+                mock.patch.object(overseer, "procs", lambda: seen.append("procs") or {}):
+            overseer.window_guess(rows, rows[0], overseer.proc_table())
+        self.assertEqual(len(seen), 1)  # one scan, handed to every window_pid() call
+
+    def test_a_click_asks_for_the_window_it_learned(self):
+        self.assertEqual(overseer.next_ordinal((1, 4)), 1)  # learned: raised again, never cycled by itself
+        self.assertEqual(overseer.next_ordinal((3, 4), advance=True), 0)  # "next window" wraps at the last
+        self.assertEqual(overseer.next_ordinal((0, 2), advance=True), 1)
+        self.assertEqual(overseer.next_ordinal(None), -1)  # nothing learned: the helper chooses
+        self.assertEqual(overseer.next_ordinal(None, guess=2), 2)
+
+    def test_the_window_menu_names_one_line_per_window(self):
+        self.assertEqual(overseer.window_labels(2), [("    window 1/2", ""), ("    window 2/2", "")])
+        self.assertEqual(overseer.window_labels(3, known=1, titles=["a", "b", "c"]),
+                         [("    window 1/3", "a"), ("✓ window 2/3", "b"), ("    window 3/3", "c")])
+        # a terminal that titles none of them, or fewer titles than windows: the lines still stand
+        self.assertEqual(overseer.window_labels(3, titles=["only"]),
+                         [("    window 1/3", "only"), ("    window 2/3", ""), ("    window 3/3", "")])
+
+    def test_a_click_asks_for_the_window_it_was_given(self):
+        seen = []
+
+        def focus_session(pid, window_ordinal=-1):
+            seen.append((pid, window_ordinal))
+            return overseer.Raise("ok")
+
+        r = self.row(10, 1000.0)
+        r.focus_pid = 12  # a background session: its terminal is another process
+        with mock.patch.object(overseer, "focus_session", focus_session):
+            self.assertEqual(overseer.focus_row(r, 1).status, "ok")
+        self.assertEqual(seen, [(12, 1)])
+
+    def test_the_window_named_by_the_gui_survives_the_kitty_check(self):
+        # focus_kitty() answers four values even when the session is not in kitty: they used to
+        # overwrite the window the GUI had chosen, so every click fell back to the helper's own choice.
+        with mock.patch.object(overseer, "focus_herdr", lambda pid: (pid, None)), \
+                mock.patch.object(overseer, "focus_tmux", lambda pid: (pid, None)), \
+                mock.patch.object(overseer, "focus_kitty", lambda pid: (pid, None, -1, "")), \
+                mock.patch.object(overseer, "focus_konsole", lambda pid: "not in Konsole"), \
+                mock.patch.object(overseer, "terminal_without_tabs", lambda pid: False), \
+                mock.patch.object(overseer, "raise_window",
+                                  lambda pid, hint="", ordinal=-1: overseer.Raise(f"ord={ordinal}")):
+            self.assertEqual(overseer.focus_session(901, 2).status, "ord=2")
+
+    def test_kitty_names_its_own_window(self):
+        seen = []
+
+        def raise_window(pid, hint="", ordinal=-1):
+            seen.append((hint, ordinal))
+            return overseer.Raise("ok (app window)")
+
+        with mock.patch.object(overseer, "focus_herdr", lambda pid: (pid, None)), \
+                mock.patch.object(overseer, "focus_tmux", lambda pid: (pid, None)), \
+                mock.patch.object(overseer, "focus_kitty", lambda pid: (pid, "ok (kitty tab)", 1, "tab title")), \
+                mock.patch.object(overseer, "raise_window", raise_window):
+            self.assertEqual(overseer.focus_session(901, 3).status, "ok (kitty tab)")
+        self.assertEqual(seen, [("tab title", 1)])  # kitty's window, not the GUI's guess
+
+    def raise_with(self, answers, ordinal=-1):
+        seen = []
+
+        def activate(pid, hint="", given=-1, service=None):
+            seen.append(given)
+            return answers[len(seen) - 1]
+
+        with mock.patch.object(overseer, "compositor", lambda: "gnome"), \
+                mock.patch.object(overseer, "dbus_has", lambda service: True), \
+                mock.patch.object(overseer, "x11_display", lambda: None), \
+                mock.patch.object(overseer, "wayland", lambda: True), \
+                mock.patch.object(overseer, "x_window", lambda chain: None), \
+                mock.patch.object(overseer, "activate_by_pid", activate):
+            return overseer.raise_window(901, "", ordinal), seen
+
+    def test_the_window_asked_for_is_the_window_raised(self):
+        raised, seen = self.raise_with([(True, 1, 4)], ordinal=1)
+        self.assertEqual((raised.status, raised.index, raised.count, seen), ("ok (win 2/4)", 1, 4, [1]))
+
+    def test_a_failed_raise_names_no_window(self):
+        raised, _ = self.raise_with([(False, -1, 0)])
+        self.assertEqual((raised.status, raised.index, raised.count), ("no window found", -1, 0))
+
+
+class ForgetGoneClicks(unittest.TestCase):
+    """The click records have to follow the rows: a session that finished leaves nothing behind."""
+
+    def test_a_click_record_goes_with_its_row(self):
+        seen = {"a": 1.0, "b": 2.0, "c": 3.0}
+        overseer.forget_gone_clicks(seen, {"b"})
+        self.assertEqual(seen, {"b": 2.0})
+
+    def test_no_rows_clears_the_table(self):
+        seen = {"a": 1.0}
+        overseer.forget_gone_clicks(seen, set())
+        self.assertEqual(seen, {})
+
+
+class RepeatClick(unittest.TestCase):
+    """A double click on a row must focus once: the second jump could raise another window."""
+
+    def setUp(self):
+        self.seen = {}
+
+    def test_the_first_click_is_kept(self):
+        self.assertFalse(overseer.repeat_click(self.seen, "row", now=10.0))
+
+    def test_the_second_click_of_a_double_click_is_dropped(self):
+        overseer.repeat_click(self.seen, "row", now=10.0)
+        self.assertTrue(overseer.repeat_click(self.seen, "row", now=10.15))
+
+    def test_a_click_after_the_window_is_kept(self):
+        overseer.repeat_click(self.seen, "row", now=10.0)
+        self.assertFalse(overseer.repeat_click(self.seen, "row", now=11.0))
+
+    def test_another_row_is_never_dropped(self):
+        overseer.repeat_click(self.seen, "row", now=10.0)
+        self.assertFalse(overseer.repeat_click(self.seen, "other row", now=10.1))
+
+
+class WindowMemory(unittest.TestCase):
+    """The window of a multi-window terminal that holds a session, learned once and kept on disk.
+
+    A GNOME Terminal process owns every one of its windows and nothing outside says which one holds a
+    session, so the window the user names has to survive a restart of the board — and a window opened
+    or closed renumbers them, which makes what was learned wrong rather than merely stale.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.old = overseer.WINDOW_MEMORY
+        self.addCleanup(setattr, overseer, "WINDOW_MEMORY", self.old)
+        overseer.WINDOW_MEMORY = os.path.join(self.tmp.name, "windows.json")
+        self.key = ("hermes", 4242, 1_000_000.0)
+
+    def alive(self, pid):
+        return (0, 0, 0, b"hermes", b"") if pid == 4242 else None
+
+    def test_a_named_window_is_remembered_across_a_restart(self):
+        learned = {}
+        self.assertTrue(overseer.remember_window(learned, self.key, 2, 4))
+        overseer.save_windows(learned)
+        with mock.patch.object(overseer, "proc_stat", self.alive):
+            self.assertEqual(overseer.load_windows(), {self.key: (2, 4)})
+
+    def test_the_same_window_is_not_rewritten(self):
+        learned = {self.key: (2, 4)}
+        self.assertFalse(overseer.remember_window(learned, self.key, 2, 4))  # nothing to save
+
+    def test_a_reshaped_terminal_forgets_its_window(self):
+        # A window opened or closed: the numbers moved, so the old one would raise a stranger.
+        learned = {self.key: (2, 4)}
+        self.assertTrue(overseer.remember_window(learned, self.key, 2, 5))
+        self.assertEqual(learned, {})
+
+    def test_one_window_is_not_worth_a_reminder(self):
+        learned = {self.key: (0, 2)}
+        self.assertTrue(overseer.remember_window(learned, self.key, 0, 1))
+        self.assertEqual(learned, {})
+        self.assertFalse(overseer.remember_window(learned, self.key, 0, 1))
+
+    def test_the_memory_of_a_finished_session_is_dropped(self):
+        overseer.save_windows({self.key: (2, 4), ("hermes", 9999, 5.0): (1, 3)})
+        with mock.patch.object(overseer, "proc_stat", self.alive):
+            self.assertEqual(overseer.load_windows(), {self.key: (2, 4)})
+
+    def test_an_unreadable_memory_does_not_stop_the_board(self):
+        with open(overseer.WINDOW_MEMORY, "w") as f:
+            f.write('{"not": "a list of entries"}')
+        self.assertEqual(overseer.load_windows(), {})
+        with open(overseer.WINDOW_MEMORY, "w") as f:
+            f.write("[[" + "1, 2]")  # a truncated write must not raise either
+        self.assertEqual(overseer.load_windows(), {})
+
+    def test_a_missing_file_is_an_empty_memory(self):
+        self.assertEqual(overseer.load_windows(), {})
 
 
 if __name__ == "__main__":

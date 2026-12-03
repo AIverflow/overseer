@@ -6,7 +6,10 @@ memory, context size, and a timeline of the context produced over 30 min.
 Age colour: fades through the steps in ~/.config/overseer/config.toml (green, yellow at 5 min, red at 1 h,
 brown-black later); grey while busy. The config also picks the fields shown and hides dead sessions.
 A yellow ⚠ (error in the last 30 min) or purple ? (waiting for you) opens a detail line when clicked.
-Click a row to focus its terminal (Konsole, tmux, herdr) or app window.
+Click a row to focus its terminal (tmux, kitty, Konsole, herdr) or app window.
+On Wayland the board re-execs itself on XWayland to stay on top, and a click raises the window through
+gnome-extension/ (or kdotool, swaymsg, hyprctl). A terminal that owns several windows keeps the one a
+click named, in ~/.cache/overseer/windows.json.
 
   ./overseer.py          GUI
   ./overseer.py --list   print once to stdout (no GUI)
@@ -26,6 +29,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -405,13 +409,31 @@ def same_ns(pid):
         return False
 
 
+# `hermes <subcommand>` is not a session (`hermes gateway run`, `hermes sessions list`…): only the plain
+# `hermes` / `hermes chat` TUI is one, whichever way it was started (`hermes`, or `python -m hermes_cli.main`).
+HERMES_SUBCMDS = {b"chat", b"model", b"moa", b"fallback", b"secrets", b"egress", b"migrate", b"gateway",
+                  b"proxy", b"lsp", b"setup", b"whatsapp", b"whatsapp-cloud", b"slack", b"send", b"login",
+                  b"logout", b"auth", b"status", b"pause", b"resume", b"cron", b"sync", b"webhook", b"portal",
+                  b"kanban", b"project", b"hooks", b"doctor", b"verify", b"security", b"approvals", b"dump",
+                  b"debug", b"backup", b"checkpoints", b"import", b"import-agent", b"config", b"skin",
+                  b"console", b"pairing", b"skills", b"bundles", b"plugins", b"curator", b"pets", b"journey",
+                  b"learning", b"memory-graph", b"memory", b"tools", b"computer-use", b"mcp", b"sessions",
+                  b"insights", b"monitoring", b"claw", b"version", b"update", b"uninstall", b"acp", b"profile",
+                  b"completion", b"dashboard", b"serve", b"desktop", b"gui", b"logs", b"prompt-size"}
+
+
+def hermes_launcher(args):
+    """True if these argv hold a Hermes CLI: `python -m hermes_cli.main` or the `hermes` console script."""
+    return b"hermes_cli.main" in b"\0".join(args) or (len(args) > 1 and os.path.basename(args[1]) == b"hermes")
+
+
 def hermes_pids():
     pids = []
     for pid, (_, tty, _, _, cmd) in procs().items():
-        if b"hermes_cli.main" not in cmd:
+        args = [a for a in cmd.split(b"\0") if a]
+        if not hermes_launcher(args):
             continue
-        args = cmd.split(b"\0")
-        if b"gateway" in args[-4:] or b"dashboard" in args[-4:]:
+        if HERMES_SUBCMDS & (set(args[-4:]) - {b"chat"}):  # a subcommand: not an interactive session
             continue
         if tty != 0 and same_ns(pid):  # has a controlling tty = interactive CLI
             pids.append(pid)
@@ -590,9 +612,13 @@ def hermes_assign(db, procs):
        are not the ones in the db)."""
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)
+        # `created_source` is not in every schema of the session db: a missing column must not leave
+        # the whole profile unreadable, so the filter is only added when it exists.
+        cols = {r[1] for r in con.execute("PRAGMA table_info(sessions)")}
+        desktop = " AND COALESCE(s.created_source, '') != 'desktop'" if "created_source" in cols else ""
         sessions = con.execute(
             "SELECT s.id, s.started_at, s.cwd, MAX(m.timestamp) FROM sessions s JOIN messages m ON m.session_id = s.id "
-            "WHERE s.source NOT IN ('oneshot', 'desktop', 'gui') AND COALESCE(s.created_source, '') != 'desktop' "
+            f"WHERE s.source IN ('cli', 'desktop', 'gui'){desktop} "
             "GROUP BY s.id HAVING MAX(m.timestamp) >= ?", (min(p[1] for p in procs) - 5,)).fetchall()
         con.close()
     except sqlite3.Error:
@@ -600,8 +626,12 @@ def hermes_assign(db, procs):
     chosen, claimed = {}, set()  # pid -> (id, started_at, cwd, last message epoch)
     for pid, started, cwd in sorted(procs, key=lambda p: -p[1]):  # newest process first
         own = [x for x in sessions if x[2] == cwd and x[3] >= started - 5 and x[0] not in claimed]
+        # A CLI opens its session when it starts: a session born within half a minute of the process is
+        # that process's own, which tells two CLIs in the same folder apart.
+        birth = [x for x in own if abs(x[1] - started) <= 30]
         if own:
-            chosen[pid] = max(own, key=lambda x: x[3])
+            chosen[pid] = (min(birth, key=lambda x: abs(x[1] - started)) if birth
+                           else max(own, key=lambda x: x[3]))
             claimed.add(chosen[pid][0])
     for n in sorted((x for x in sessions if not x[2] and x[0] not in claimed), key=lambda x: x[1]):
         cands = [pid for pid, started, _ in procs
@@ -1198,11 +1228,129 @@ def wayland():
     return bool(os.environ.get("WAYLAND_DISPLAY")) or os.environ.get("XDG_SESSION_TYPE") == "wayland"
 
 
+X11_SOCKETS = ("/tmp/.X11-unix", os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", ".X11-unix"))
+XWAYLAND_MARK = "OVERSEER_XWAYLAND"  # set once the GUI runs on GDK's X11 backend: no second re-exec
+FOCUS_SERVICES = ("io.github.aiverflow.OverseerFocus",  # the extension, reverse-DNS since version 2
+                  "org.overseer.Focus")  # the name its first version owned
+FOCUS_PATH = "/org/overseer/Focus"
+EXT_DIRS = (os.path.expanduser("~/.local/share/gnome-shell/extensions/overseer-focus@theo"),
+            "/usr/share/gnome-shell/extensions/overseer-focus@theo")
+# Statuses are short (the title bar shows ~22 characters); the long sentence is the GUI tooltip.
+STATUS_HELP = {
+    "needs GNOME extension": "A click on a window that runs on Wayland needs the Overseer Focus GNOME "
+                             "extension: copy gnome-extension/ to ~/.local/share/gnome-shell/extensions/ "
+                             "and enable it (see the README).",
+    "extension: log out": "The Overseer Focus extension is installed, but GNOME loads an extension only "
+                          "when the session starts: log out and back in.",
+    "needs kdotool": "A click on KDE Wayland needs kdotool: sudo apt install kdotool.",
+    "no focus helper": "No known way to raise a window on this desktop: see the Wayland section of the README.",
+    "needs kitty": "The session runs in kitty, but the kitty binary is not on PATH: a click cannot select its tab.",
+    "needs kitty r-c": "The session runs in kitty, but kitty was started without remote control: put "
+                       "\"allow_remote_control socket-only\" and \"listen_on unix:/tmp/kitty-{kitty_pid}\" "
+                       "in ~/.config/kitty/kitty.conf, then restart kitty.",
+    "kitty window gone": "kitty no longer lists the window of this session: its tab was closed or moved.",
+    "window only, no tab": "This session runs in GNOME Terminal, which keeps every tab inside one window "
+                           "and exposes no page number: nothing outside it can tell which tab holds a session, "
+                           "so the click raises the window and never switches the tab. Run the session in "
+                           "kitty, Konsole, tmux or herdr for a click that lands on the right tab.",
+    "tab selected, no raise": "The tab was selected, but the window could not be brought to the front: see the "
+                              "Wayland section of the README (a Shell extension, kdotool, swaymsg or hyprctl "
+                              "is needed for that).",
+    # Digits are normalised to N when looked up: the real text carries the window numbers.
+    "ok (win N/N)": "That process runs several windows, and nothing outside it says which one holds this "
+                    "session: the board remembers the window the click was given and raises that same one "
+                    "next time. Right-click the row to name another one.",
+    "win N/N, no tab": "The window came to the front, but the tab did not change: GNOME Terminal keeps every "
+                       "tab inside one window and exposes no page number, so nothing outside it can tell "
+                       "which tab holds a session. Right-click the row to name the window that does.",
+}
+
+
+def x11_display():
+    """The X display this session can reach (XWayland counts), or None when there is no X server."""
+    m = re.search(r":(\d+)", os.environ.get("DISPLAY", ""))
+    if not m or not any(os.path.exists(f"{d}/X{m.group(1)}") for d in X11_SOCKETS):
+        return None
+    return os.environ["DISPLAY"]
+
+
+def compositor():
+    """Which desktop to ask for a window raise: 'sway', 'hyprland', 'gnome', 'kde', or ''."""
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    if os.environ.get("SWAYSOCK"):
+        return "sway"
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return "hyprland"
+    if "gnome" in desktop or "unity" in desktop:
+        return "gnome"
+    return "kde" if "kde" in desktop or "plasma" in desktop else ""
+
+
+def display_is_x11(name):
+    """A Gdk display name: ':0', ':1'… on X11 (XWayland included), 'wayland-0' on Wayland."""
+    return bool(name) and not name.startswith("wayland")
+
+
+def use_xwayland():
+    """Under Wayland, re-exec on GDK's X11 backend, then return only if there is nothing to do.
+
+    Wayland has no client-side keep-above: a native Wayland window cannot ask to stay on top, and GNOME
+    ignores the request. An X11 window keeps _NET_WM_STATE_ABOVE, which mutter, KWin and sway all honour —
+    so the board stays above its windows, which is the whole point of it."""
+    if not wayland() or os.environ.get(XWAYLAND_MARK) or "GDK_BACKEND" in os.environ:
+        # A GDK_BACKEND set by the user (or by "GDK_BACKEND=wayland python3 overseer.py") is their call:
+        # it is never overridden here, the board just says it cannot stay on top.
+        return
+    if os.environ.get("OVERSEER_BACKEND") == "wayland" or not x11_display():
+        return  # no XWayland (or the user asked for Wayland): the board runs, but drops behind
+    env = dict(os.environ, GDK_BACKEND="x11", **{XWAYLAND_MARK: "1"})
+    try:
+        os.execve(sys.executable, [sys.executable, *sys.argv], env)
+    except OSError:
+        pass  # no X server answered after all: stay on Wayland rather than die at start-up
+
+
 def gdbus(service, path, method, *args):
+    # `--` ends the options, and it is not cosmetic: without it gdbus drops an empty argument (the empty
+    # window hint of every non-kitty raise) and answers "Usage:" — so no window was ever raised on Wayland.
     r = subprocess.run(["gdbus", "call", "--session", "--dest", service,
-                        "--object-path", path, "--method", method, *args],
+                        "--object-path", path, "--method", method, "--", *args],
                        capture_output=True, text=True, timeout=5, check=False)
     return r.stdout.strip() if r.returncode == 0 else None
+
+
+def gdbus_int(out):
+    """The integer a gdbus call answered, or None.
+
+    gdbus prints the D-Bus type in front of a 32- or 64-bit integer — `(uint32 2,)`, `(int64 1234,)` —
+    so the digits do not follow the parenthesis. Reading them strictly is what once made a version-2
+    extension answer version 0: its window list was asked for behind a version that looked too old."""
+    m = re.search(r"\(\s*(?:u?int(?:32|64)\s+)?(-?\d+),?\s*\)", out or "")
+    return int(m.group(1)) if m else None
+
+
+def dbus_has(service):
+    """True if a session D-Bus name has an owner (the extension is installed and enabled)."""
+    return (gdbus("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                  "org.freedesktop.DBus.NameHasOwner", service) or "").strip() == "(true,)"
+
+
+def focus_service():
+    """The extension's bus name, or "" when none is answering.
+
+    The extension owns two: the reverse-DNS name it has had since version 2, and the original one, so a
+    board and an extension installed at different times still find each other."""
+    return next((name for name in FOCUS_SERVICES if dbus_has(name)), "")
+
+
+def extension_api(service):
+    """The extension's API version: 2 and up know the window arguments and ListWindows, 1 knows one pid.
+
+    An extension from before the version method answers nothing, which is version 0 here — that is what
+    keeps a click working on an install that has not been reloaded yet."""
+    out = gdbus(service, FOCUS_PATH, "org.overseer.Focus1.Version")
+    api = gdbus_int(out)
+    return 0 if api is None else api
 
 
 def nodes(service, path, pattern=r"node (\d+)"):
@@ -1230,11 +1378,17 @@ def environ(pid):
         return {}
 
 
+def terminal_without_tabs(pid):
+    """True when `pid` runs in GNOME Terminal, the one common terminal that cannot be asked for its tab.
+
+    It keeps every tab inside a single window; its D-Bus switches a tab by index, and a session carries no
+    index (only GNOME_TERMINAL_SCREEN), so a click can raise the window and never pick the tab."""
+    return b"GNOME_TERMINAL_SCREEN" in environ(pid)
+
+
 def session_pid(service, sid):
     """Pid of the shell running in Konsole session `sid`."""
-    m = re.search(r"\((\d+),\)", gdbus(service, f"/Sessions/{sid}",
-                                        "org.kde.konsole.Session.processId") or "")
-    return int(m.group(1)) if m else None
+    return gdbus_int(gdbus(service, f"/Sessions/{sid}", "org.kde.konsole.Session.processId"))
 
 
 def session_list(service, wid):
@@ -1266,11 +1420,11 @@ def konsole_x_windows(service):
     if missing("xdotool", "xprop"):  # focus_konsole reports the missing tool
         return set()
     try:
-        m = re.search(r"(\d+),\)", gdbus("org.freedesktop.DBus", "/org/freedesktop/DBus",
-                                            "org.freedesktop.DBus.GetConnectionUnixProcessID", service) or "")
-        if not m:
+        pid = gdbus_int(gdbus("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                              "org.freedesktop.DBus.GetConnectionUnixProcessID", service))
+        if pid is None:
             return set()
-        out = subprocess.run(["xdotool", "search", "--pid", m.group(1)],
+        out = subprocess.run(["xdotool", "search", "--pid", str(pid)],
                              capture_output=True, text=True, timeout=5, check=False).stdout.split()
         root = subprocess.run(["xprop", "-root", "_NET_CLIENT_LIST"],
                               capture_output=True, text=True, timeout=5, check=False).stdout
@@ -1284,9 +1438,9 @@ def konsole_xids(service):
     """{Konsole window id: X window id}. D-Bus has no direct link between the two."""
     live = set()
     for mw in nodes(service, "/konsole", r"node (MainWindow_\d+)"):
-        m = re.search(r"(\d+),\)", gdbus(service, f"/konsole/{mw}", "org.kde.KMainWindow.winId") or "")
-        if m:
-            live.add(m.group(1))
+        wid = gdbus_int(gdbus(service, f"/konsole/{mw}", "org.kde.KMainWindow.winId"))
+        if wid is not None:
+            live.add(str(wid))
     live |= konsole_x_windows(service)  # Konsole exports a D-Bus object for only some of its windows
     found = {}
     wids = nodes(service, "/Windows")
@@ -1324,17 +1478,15 @@ def focus_konsole(pid):
             return "tab not found"
         gdbus(service, f"/Windows/{wid}", "org.kde.konsole.Window.setCurrentSession", sid)
         display = environ(pid).get(b"DISPLAY", b"").decode()
-        if display and display != os.environ.get("DISPLAY"):
+        if not wayland() and display and display != os.environ.get("DISPLAY"):
             return f"tab selected, but Konsole is on another display ({display})"
-        if wayland():
-            return "tab selected (Wayland: cannot raise the window)"
-        if m := missing("xdotool", "xprop"):
-            return needs(m)
-        xid = konsole_xids(service).get(wid)
-        if not xid:
-            return "tab selected (window not found)"
-        subprocess.run(["xdotool", "windowactivate", xid], timeout=5, check=False)
-        return "ok"
+        # With several Konsole windows, only the D-Bus window id leads to the right one.
+        xid = konsole_xids(service).get(wid) if not missing("xdotool", "xprop") else None
+        if xid:
+            subprocess.run(["xdotool", "windowactivate", xid], timeout=5, check=False)
+            return "ok"
+        raised = raise_window(pid)  # Wayland: the desktop raises the window, when it can
+        return "ok" if raised.status.startswith("ok") else f"tab selected ({raised.status})"
     except (OSError, subprocess.SubprocessError) as e:
         return f"error: {e}"
 
@@ -1399,27 +1551,201 @@ def focus_herdr(pid):
     return (client, None) if client else (None, "herdr not attached")
 
 
-def focus_window(pid):
-    """Raise the first X window owned by `pid` or one of its ancestors (desktop apps)."""
-    if wayland():
-        return "app window not raised (Wayland: cannot raise the window)"
-    if m := missing("xprop", "xdotool"):
-        return needs(m)
+def kitty_ls(kitty, listen):
+    """kitty's tree — its OS windows in creation order, each with its tabs and the windows in them."""
     try:
-        # Only windows managed by the WM (incl. minimized): Electron also owns hidden helper windows.
+        r = subprocess.run([kitty, "@", "--to", listen, "ls"], capture_output=True, text=True,
+                           timeout=5, check=False)
+        return json.loads(r.stdout) if r.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+
+def kitty_window(tree, wid, chain):
+    """(ordinal, title) of the OS window holding the kitty window `wid`, or a pid of `chain`; else None.
+
+    kitty numbers its OS windows in creation order and so does the compositor, so the ordinal itself
+    names the window to raise — one kitty process owns every one of its OS windows, one pid."""
+    os_windows = sorted(tree, key=lambda w: w.get("id") or 0)
+
+    def find(test):
+        for ordinal, os_window in enumerate(os_windows):
+            for tab in os_window.get("tabs") or []:
+                for win in tab.get("windows") or []:
+                    if test(win):
+                        return ordinal, tab.get("title") or ""
+        return None
+
+    def pids(win):
+        return {win.get("pid")} | {p.get("pid") for p in win.get("foreground_processes") or []}
+
+    return find(lambda w: wid and str(w.get("id")) == wid) or find(lambda w: pids(w) & set(chain))
+
+
+def focus_kitty(pid):
+    """Select the kitty tab showing `pid`. Returns (kitty pid, status, ordinal, hint): status is None when
+    `pid` is not in kitty, and (ordinal, hint) name the OS window that holds the tab, for the raise."""
+    env = environ(pid)
+    wid = env.get(b"KITTY_WINDOW_ID", b"").decode()
+    if not wid:
+        return pid, None, -1, ""
+    kitty_pid = int(env.get(b"KITTY_PID", b"0") or 0) or pid
+    kitty = shutil.which("kitty")
+    if not kitty:
+        return kitty_pid, "needs kitty", -1, ""
+    listen = env.get(b"KITTY_LISTEN_ON", b"").decode()
+    if not listen:  # kitty without allow_remote_control + listen_on: no way in
+        return kitty_pid, "needs kitty r-c", -1, ""
+    try:
+        # Every OS window of one kitty process shares its pid, so the raise has to name the window:
+        # `focus-window` switches the tab but cannot bring another OS window of the same process up.
+        ordinal, hint = kitty_window(kitty_ls(kitty, listen), wid, ancestors(pid)) or (-1, "")
+        # The inherited window id names the tab; the pids cover a session moved to another tab since.
+        for match in (f"id:{wid}", *(f"pid:{p}" for p in ancestors(pid))):
+            r = subprocess.run([kitty, "@", "--to", listen, "focus-window", "--match", match],
+                               capture_output=True, text=True, timeout=5, check=False)
+            if r.returncode == 0:
+                return kitty_pid, "ok (kitty tab)", ordinal, hint
+    except (OSError, subprocess.SubprocessError) as e:
+        return kitty_pid, f"error: {e}", -1, ""
+    return kitty_pid, "kitty window gone", -1, ""
+
+
+def x_window(chain):
+    """X id of the first window the WM manages (minimized ones included) owned by a pid of `chain`, or None.
+    Only X11 and XWayland windows have one: a native Wayland window is invisible to X."""
+    if not x11_display() or missing("xprop", "xdotool"):
+        return None
+    try:
+        # Managed only: Electron also owns hidden helper windows.
         out = subprocess.run(["xprop", "-root", "_NET_CLIENT_LIST"],
                              capture_output=True, text=True, timeout=5, check=False).stdout
         managed = {str(int(h, 16)) for h in re.findall(r"0x[0-9a-f]+", out)}
-        for p in ancestors(pid):
-            r = subprocess.run(["xdotool", "search", "--pid", str(p)],
-                               capture_output=True, text=True, timeout=5, check=False)
-            for xid in r.stdout.split():
+        for p in chain:
+            found = subprocess.run(["xdotool", "search", "--pid", str(p)], capture_output=True, text=True,
+                                   timeout=5, check=False).stdout.split()
+            for xid in found:
                 if xid in managed:
-                    subprocess.run(["xdotool", "windowactivate", xid], timeout=5, check=False)
-                    return "ok (app window)"
-        return "no window found"
+                    return xid
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def extension_installed():
+    """True if the Overseer Focus extension is on disk (GNOME scans that folder only when the session starts)."""
+    return any(os.path.isdir(d) for d in EXT_DIRS)
+
+
+def activate_by_pid(pid, hint="", ordinal=-1, service=None):
+    """Ask the GNOME extension for one window of `pid`. Returns (activated, index, windows) among the
+    windows that process owns.
+
+    The window arguments came after the first extension, and that first extension had no version method
+    either, so a version number cannot tell whether they are understood: they are tried, and the call
+    with one pid — the only one an older extension knows — answers the fallback."""
+    service = service or focus_service()
+    out = gdbus(service, FOCUS_PATH, "org.overseer.Focus1.ActivateByPid", str(pid), hint, str(ordinal))
+    if out is None:
+        out = gdbus(service, FOCUS_PATH, "org.overseer.Focus1.ActivateByPid", str(pid)) or ""
+        return out.startswith("(true"), 0, 1
+    m = re.match(r"\((true|false), (-?\d+), (\d+)\)", out)
+    return ((m.group(1) == "true", int(m.group(2)), int(m.group(3))) if m
+            else (out.startswith("(true"), 0, 1))
+
+
+def list_windows(pid, service=None):
+    """How many windows `pid` owns, and their titles, in the order the ordinal names them.
+
+    None when the extension cannot answer — too old, or not there: the caller then offers no window menu
+    and the click keeps using what it learned before."""
+    service = service or focus_service()
+    if not service or extension_api(service) < 2:
+        return None
+    out = gdbus(service, FOCUS_PATH, "org.overseer.Focus1.ListWindows", str(pid)) or ""
+    m = re.match(r"\((\d+), (?:@as )?\[(.*)\]\)$", out.strip())
+    if not m:
+        return None
+    titles = re.findall(r"'((?:[^'\\]|\\.)*)'", m.group(2))
+    return int(m.group(1)), titles
+
+
+class Raise:
+    """What a raise did: the status the title bar shows, and which window of how many it landed on.
+
+    The window numbers are worth carrying because the GUI remembers them per session; a raise that names
+    no window (an X11 window, a process with a single one, a failure) answers -1/0 and the status alone
+    says what happened. This used to be a module-level dict filled by the raise and read by the GUI, which
+    made every test reset it and hid the data flow."""
+
+    def __init__(self, status, index=-1, count=0):
+        self.status, self.index, self.count = status, index, count
+
+    def __str__(self):
+        return self.status  # what --focus prints and the title bar shows
+
+    def __repr__(self):
+        return f"Raise({self.status!r}, {self.index}, {self.count})"
+
+
+def raise_wayland(chain, hint="", ordinal=-1):
+    """Raise the window of one of `chain`'s pids through the desktop's own tool. Returns a `Raise`.
+
+    Wayland gives a client no way to raise another client's window, on purpose. What is left is the
+    desktop's privileged side: a Shell extension (GNOME), or a tool that talks to the compositor
+    (kdotool on KDE, swaymsg on sway, hyprctl on Hyprland)."""
+    where = compositor()
+    try:
+        if where == "gnome":
+            service = focus_service()
+            if not service:
+                return Raise("extension: log out" if extension_installed() else "needs GNOME extension")
+            for pid in chain:
+                ok, index, count = activate_by_pid(pid, hint, ordinal, service)
+                if ok:
+                    status = "ok (app window)" if count < 2 else f"ok (win {index + 1}/{count})"
+                    return Raise(status, index, count)
+            return Raise("no window found")
+        if where == "kde":
+            if not shutil.which("kdotool"):
+                return Raise("needs kdotool")
+            for pid in chain:
+                r = subprocess.run(["kdotool", "windowactivate", "--pid", str(pid)],
+                                   capture_output=True, text=True, timeout=5, check=False)
+                if r.returncode == 0 and r.stdout.strip():
+                    return Raise("ok (app window)")
+            return Raise("no window found")
+        if where == "sway":
+            for pid in chain:
+                r = subprocess.run(["swaymsg", f"[pid={pid}] focus"],
+                                   capture_output=True, text=True, timeout=5, check=False)
+                if r.returncode == 0 and "true" in r.stdout:
+                    return Raise("ok (app window)")
+            return Raise("no window found")
+        if where == "hyprland":
+            for pid in chain:
+                r = subprocess.run(["hyprctl", "dispatch", "focuswindow", f"pid:{pid}"],
+                                   capture_output=True, text=True, timeout=5, check=False)
+                if r.returncode == 0 and "ok" in r.stdout:
+                    return Raise("ok (app window)")
+            return Raise("no window found")
     except (OSError, subprocess.SubprocessError) as e:
-        return f"error: {e}"
+        return Raise(f"error: {e}")
+    return Raise("no focus helper")
+
+
+def raise_window(pid, hint="", ordinal=-1):
+    """Bring the window of `pid` or one of its ancestors to the front. Returns a `Raise`.
+
+    `hint` and `ordinal` name which window to pick when one process owns several (see gnome-extension/):
+    they reach the compositor helper only, X11 needs no help since xdotool activates one exact window."""
+    chain = ancestors(pid)
+    if xid := x_window(chain):
+        subprocess.run(["xdotool", "windowactivate", xid], timeout=5, check=False)
+        return Raise("ok (app window)")
+    if not wayland():
+        return Raise(needs(m) if (m := missing("xprop", "xdotool")) else "no window found")
+    return raise_wayland(chain, hint, ordinal)
 
 
 def open_url(url):
@@ -1433,30 +1759,156 @@ def open_url(url):
         return f"error: {e}"
 
 
-def focus_session(pid):
-    """Focus the terminal showing `pid` (tmux pane, then Konsole tab), else its app window.
-    Returns a status string."""
+def window_only(raised):
+    """What a raise of a tab-less terminal really did: "ok (app window)" or "ok (win 2/2)" → a status."""
+    m = re.match(r"^ok \((?:win (\d+/\d+)|app window)\)$", raised or "")
+    return f"win {m.group(1)}, no tab" if m and m.group(1) else "window only, no tab"
+
+
+class Found:
+    """Where a session lives: the process whose window to raise, what a terminal already did, and the
+    window that terminal named.
+
+    `status` is empty while no terminal has answered: they are nested — a herdr pane runs in a tmux pane,
+    inside a kitty tab — so each one looks before the next, and the first that switches something ends
+    the walk. `needs_raise` is the one step a terminal can leave undone: kitty switches its tab but
+    cannot bring one of its own OS windows forward."""
+
+    def __init__(self, pid, status=None, hint="", ordinal=-1, needs_raise=False):
+        self.pid, self.status, self.hint, self.ordinal = pid, status, hint, ordinal
+        self.needs_raise = needs_raise
+
+
+def terminal_of(pid, window_ordinal=-1):
+    """The tab a session lives in, from the outermost terminal inwards: herdr, tmux, kitty, Konsole.
+
+    A registry of independent selectors would misdescribe this: the order is a nesting (a herdr pane is
+    also a tmux pane and a kitty tab), so the walk is a chain, and it is written as one."""
+    found = Found(pid, ordinal=window_ordinal)
+    found.pid, found.status = focus_herdr(found.pid)
+    if found.pid and not found.status:
+        found.pid, found.status = focus_tmux(found.pid)
+    if not found.status:
+        found.pid, found.status, ordinal, hint = focus_kitty(found.pid)
+        if found.status:  # kitty answered and named its OS window; raising it is our job either way
+            found.hint, found.ordinal = hint, ordinal
+            found.needs_raise = True
+        else:  # not in kitty: the window the GUI named is the one to raise
+            found.ordinal = window_ordinal
+    if not found.status:
+        status = focus_konsole(found.pid)  # Konsole raises its own window once it switched the tab
+        found.status = "" if status == "not in Konsole" else status
+    return found
+
+
+def focus_session(pid, window_ordinal=-1):
+    """Focus the terminal showing `pid` (herdr pane, tmux pane, kitty tab, Konsole tab), else its app window.
+    Returns a `Raise`. `window_ordinal` names the window of a terminal that owns several (the GUI gives the
+    one it learned per session); -1 lets the desktop helper choose."""
     try:
-        pid, status = focus_herdr(pid)
-        if pid and not status:
-            pid, status = focus_tmux(pid)
+        found = terminal_of(pid, window_ordinal)
+        if found.needs_raise:
+            raised = raise_window(found.pid, found.hint, found.ordinal)
+            if not found.status.startswith("ok"):  # the tab did not switch: the window still comes up
+                return Raise(found.status)
+            # The tab is kitty's news; the window numbers come from the raise, for the GUI to keep.
+            return (Raise(found.status, raised.index, raised.count) if raised.status.startswith("ok")
+                    else Raise("tab selected, no raise"))
+        if found.status:
+            return Raise(found.status)  # the terminal switched its own tab and nothing is left to raise
+        raised = raise_window(found.pid, "", found.ordinal)
+        if raised.status.startswith("ok") and terminal_without_tabs(found.pid):
+            # the window came up, the tab did not change: do not claim it did
+            return Raise(window_only(raised.status), raised.index, raised.count)
+        return raised
     except (OSError, subprocess.SubprocessError) as e:
-        return f"error: {e}"
-    status = status or focus_konsole(pid)
-    return focus_window(pid) if status == "not in Konsole" else status
+        return Raise(f"error: {e}")
 
 
-def focus_row(r):
-    """Bring the session of row `r` to the front. Returns a status string."""
+def window_pid(pid, table=None):
+    """The process that owns the window a session runs in: its first ancestor that no longer shares the
+    session's terminal. Every GNOME Terminal window belongs to `gnome-terminal-server`, not to the shell
+    or the session running inside it, so sessions in different windows still share that one pid.
+
+    `table` lets a caller that asks about many sessions read the process table once: it is a scan of
+    /proc per call otherwise, and a click on a board of ten sessions asked ten times."""
+    table = procs() if table is None else table
+    tty = table.get(pid, (0, 0, 0, b"", b""))[1]
+    for p in ancestors(pid)[1:]:
+        if table.get(p, (0, -1))[1] != tty:
+            return p
+    return pid
+
+
+def window_guess(rows, row, table=None):
+    """Which window of the terminal most likely holds `row`, before anything was learned.
+
+    One process can own several windows (every GNOME Terminal window belongs to `gnome-terminal-server`)
+    and nothing outside it says which one holds a given session. But the helper lists a process's
+    windows in creation order, and a window is created with the session that first ran in it: so the
+    oldest session of the terminal sits in the first window. A guess, corrected by the click that
+    finds it wrong (right-click > next window)."""
+    table = procs() if table is None else table  # one /proc scan for the whole board, not one per row
+    owner = window_pid(row.focus_pid or row.pid, table)
+    siblings = sorted((x for x in rows if window_pid(x.focus_pid or x.pid, table) == owner),
+                      key=lambda x: x.started or 0)
+    return next((i for i, x in enumerate(siblings) if x is row), -1)
+
+
+def focus_row(r, window_ordinal=-1):
+    """Bring the session of row `r` to the front. Returns a `Raise`."""
     if r.url:
-        return open_url(r.url)
+        return Raise(open_url(r.url))
     if r.detached:
-        return f"background session, no terminal (claude attach {r.name})"
-    return focus_session(r.focus_pid or r.pid)
+        return Raise(f"background session, no terminal (claude attach {r.name})")
+    return focus_session(r.focus_pid or r.pid, window_ordinal)
+
+
+def next_ordinal(known, advance=False, guess=-1):
+    """The window a click asks for: the one learned for its session, the next one when the click asked to
+    move on, else `guess`. -1 says nothing is known: the desktop helper then chooses.
+
+    A number that comes back is always inside the windows the terminal had when it was learned; the
+    counts are checked again by the helper, which drops a stale one instead of raising a stranger."""
+    if not known:
+        return guess
+    return (known[0] + 1) % known[1] if advance else known[0]
+
+
+def window_labels(count, known=None, titles=()):
+    """The lines of the window menu: one per window of the terminal, the remembered one ticked, with the
+    title that window carries — when it has one of its own (GNOME Terminal titles all of them alike)."""
+    return [(("✓ " if known == i else "    ") + f"window {i + 1}/{count}",
+             titles[i] if i < len(titles) else "") for i in range(count)]
+
+
+REPEAT_CLICK_S = 0.5  # a second click on the same row inside this window is the same gesture
+STATUS_HOLD_S = 6.0  # how long a click's result keeps the title bar before the count takes it back
+
+
+def forget_gone_clicks(seen, keys):
+    """Drop the click records of rows that are not shown any more: the table is read on every click, and
+    an entry per session the board has ever displayed would grow for as long as it runs."""
+    for gone in [k for k in seen if k not in keys]:
+        del seen[gone]
+
+
+def repeat_click(seen, key, now=None, window=REPEAT_CLICK_S):
+    """True when `key` was clicked less than `window` seconds ago, and record this click otherwise.
+
+    A double click on a row used to focus twice. The second jump can land on another window when the
+    sessions share one process (every GNOME Terminal window belongs to the same server pid), so the
+    second click of a double click is dropped: one gesture, one focus."""
+    now = time.monotonic() if now is None else now
+    if now - seen.get(key, -window) < window:
+        return True
+    seen[key] = now
+    return False
 
 
 # ---------------------------------------------------------------- GUI
 def run_gui(args):
+    use_xwayland()  # Wayland: re-exec on GDK's X11 backend, the only way to stay on top
     import gi
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
@@ -1465,6 +1917,10 @@ def run_gui(args):
     if Gdk.Screen.get_default() is None:
         raise SystemExit("overseer: no display found (DISPLAY / WAYLAND_DISPLAY not set or not reachable).\n"
                          "Run it from your desktop session, or use --list for text output.")
+    if not display_is_x11(Gdk.Display.get_default().get_name()):
+        print("Overseer: Wayland without XWayland: the board cannot stay above other windows "
+              "(OVERSEER_BACKEND=wayland keeps this backend on purpose).", file=sys.stderr)
+
     Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
     css = Gtk.CssProvider()
     css.load_from_data(CSS)
@@ -1695,8 +2151,11 @@ def run_gui(args):
                                  + " — click to focus")
             listbox.add(row)
             pids[row] = r
+        forget_gone_clicks(clicked, {tuple(row_key(r)) for r in rows})
         hidden = f" · {total - len(rows)} hidden" if total > len(rows) else ""
-        status.set_text(f"{len(rows)}{hidden} · {time.strftime('%H:%M:%S')}")
+        # A click's result stays readable for a few seconds: the refresh used to wipe it at once.
+        if time.monotonic() - status_shown[0] > STATUS_HOLD_S:
+            status.set_text(f"{len(rows)}{hidden} · {time.strftime('%H:%M:%S')}")
         listbox.show_all()
         return True
 
@@ -1705,17 +2164,61 @@ def run_gui(args):
         GLib.idle_add(lambda: (refresh(), False)[1])  # not inside the button's own signal: refresh destroys the button
 
     busy_lock = threading.Lock()
+    clicked = {}  # row key -> monotonic time of its last click, so a double click counts once
 
-    def focus(r):
-        if busy_lock.acquire(blocking=False):  # ignore double-click while one focus runs
+    status_shown = [0.0]  # monotonic time a click's result was last written: the count waits its turn
+
+    def show_status(text):
+        """What the last click did. Short enough for the title bar; the long form is the tooltip."""
+        status_shown[0] = time.monotonic()
+        status.set_text(text)
+        # Statuses that carry window numbers ("ok (win 2/2)") are documented with N in place of the digits.
+        status.set_tooltip_text(STATUS_HELP.get(text) or STATUS_HELP.get(re.sub(r"\d", "N", text), text))
+
+    windows = load_windows()  # row key -> (index, count): the window of its terminal holding this session
+
+    def focus(r, advance=False, ordinal=None):
+        key = tuple(row_key(r))
+        if repeat_click(clicked, key):  # a double click is one gesture, not two jumps
+            return
+        if busy_lock.acquire(blocking=False):  # ignore a second click while one focus runs
+            known = windows.get(key)
+            if ordinal is None:  # not named from the menu: the window learned earlier, else a guess
+                ordinal = next_ordinal(known, advance)
+                if ordinal < 0:  # nothing learned yet: the order the sessions started is the best guess
+                    ordinal = window_guess(frame["rows"], r, proc_table())
             try:
                 try:
-                    result = focus_row(r)
+                    raised = focus_row(r, ordinal)
                 except Exception as e:  # noqa: BLE001
-                    result = f"error: {e}"
+                    raised = Raise(f"error: {e}")
+                if (raised.count > 1  # one session, one window: it does not cycle
+                        and remember_window(windows, key, raised.index, raised.count)):
+                    save_windows(windows)  # a restart of the board must not have to learn it again
             finally:
                 busy_lock.release()
-            GLib.idle_add(status.set_text, result)
+            GLib.idle_add(show_status, raised.status)
+
+    def window_menu(r):
+        """The windows of this row's terminal, to name the one that holds it. None when there are not
+        several to choose from, or when the extension cannot list them.
+
+        Nothing outside the terminal says which of its windows holds a session, and the guess can be
+        wrong: this list lets the user say once, and the answer is remembered (and written to disk)."""
+        listed = list_windows(window_pid(r.focus_pid or r.pid))
+        if not listed or listed[0] < 2:  # one window needs no menu: a click already raises it
+            return None
+        count, titles = listed
+        known = windows.get(tuple(row_key(r)))
+        sub = Gtk.Menu()
+        for i, (label, title) in enumerate(window_labels(count, known[0] if known else None, titles)):
+            item = Gtk.MenuItem(label=label)
+            if title:
+                item.set_tooltip_text(title)  # what that window holds, when the terminal titles it
+            item.connect("activate", lambda _i, n=i: threading.Thread(
+                target=focus, args=(r, False, n), daemon=True).start())
+            sub.append(item)
+        return sub
 
     def on_click(_lb, row):
         r = pids.get(row)
@@ -1785,6 +2288,14 @@ def run_gui(args):
             item = Gtk.MenuItem(label="Hide this session")
             item.connect("activate", lambda _i: hide(r))
             menu.append(item)
+            item = Gtk.MenuItem(label="Next window of this terminal")
+            item.connect("activate", lambda _i: threading.Thread(target=focus, args=(r, True),
+                                                                 daemon=True).start())
+            menu.append(item)
+            if (sub := window_menu(r)):  # which window holds it: say it once, the board keeps it
+                pick = Gtk.MenuItem(label="Window of this terminal")
+                pick.set_submenu(sub)
+                menu.append(pick)
         if load_hidden():
             item = Gtk.MenuItem(label="Show hidden sessions")
             item.connect("activate", lambda _i: show_all_hidden())
@@ -1812,6 +2323,7 @@ def run_gui(args):
 
 
 HIDDEN = f"{HOME}/.cache/overseer/hidden.json"
+WINDOW_MEMORY = f"{HOME}/.cache/overseer/windows.json"
 
 
 def row_key(r):
@@ -1833,6 +2345,65 @@ def save_hidden(keys):
     with open(HIDDEN + ".tmp", "w") as f:
         json.dump(keys, f)
     os.replace(HIDDEN + ".tmp", HIDDEN)
+
+
+def load_windows():
+    """The window of its terminal learned for each session last time, as {row key: (index, count)}.
+
+    One GNOME Terminal process owns every one of its windows, so a pid alone does not say which one
+    holds a session: the window the user named is remembered here, across restarts of the board. An
+    entry whose process ended is dropped, and so is anything unreadable — a bad file must not stop
+    the board from starting."""
+    try:
+        with open(WINDOW_MEMORY) as f:
+            rows = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    learned = {}
+    for entry in rows if isinstance(rows, list) else []:
+        try:
+            key, index, count = entry
+            key = tuple(key)
+            if count >= 2 and proc_stat(key[1]):
+                learned[key] = (int(index), int(count))
+        except (TypeError, ValueError):
+            continue
+    return learned
+
+
+def save_windows(learned):
+    """Write what this board has learned; a load drops the entries whose process has ended.
+
+    The file is a cache, not a state: two boards can run at once (one started at login, one by hand),
+    each writes what it knows and the last one wins. It is deliberately not merged with what is on disk
+    — merging would bring back the entries a board has just dropped because its terminal changed shape,
+    and a stale window number raises a stranger. The write goes through a temporary file and a rename,
+    so a board reading at that moment sees one file or the other, never half of one."""
+    os.makedirs(os.path.dirname(WINDOW_MEMORY), exist_ok=True)
+    with open(WINDOW_MEMORY + ".tmp", "w") as f:
+        json.dump([[list(k), i, c] for k, (i, c) in learned.items()], f)
+    os.replace(WINDOW_MEMORY + ".tmp", WINDOW_MEMORY)
+
+
+def remember_window(learned, key, index, count):
+    """Record which window of its terminal holds `key`, in `learned`. Returns True when it changed.
+
+    Window numbers only mean something for one shape of the terminal: a window opened or closed
+    renumbers them, so a count that no longer matches drops what was learned instead of raising a
+    stranger on the next click — the click guesses again and the menu lets the user name the window."""
+    old = learned.get(key)
+    if count < 2:  # one window: nothing to remember
+        if old is None:
+            return False
+        learned.pop(key, None)
+        return True
+    if old and old[1] != count:
+        learned.pop(key, None)
+        return True
+    if old == (index, count):
+        return False
+    learned[key] = (index, count)
+    return True
 
 
 def visible_rows(cfg=None):
@@ -1873,7 +2444,7 @@ def main():
     cw, cl = thresholds()
     args.warn, args.limit = args.warn or cw, args.limit or cl
     if args.focus:
-        print(focus_session(args.focus))
+        print(focus_session(args.focus))  # Raise prints its status
     elif args.next:
         r = next_row(visible_rows()[0], args.warn)  # the prompt cache lasts ~5 min: the 1st colour step
         print(f"{r.name} ({'busy' if r.busy else fmt_age(r.age)}): {focus_row(r)}" if r
