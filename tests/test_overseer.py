@@ -369,3 +369,41 @@ class ProcTable(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Config(unittest.TestCase):
+    def test_merge_keeps_defaults_and_drops_unknown(self):
+        c = overseer.merge_config({"fields": {"model": False, "bogus": 1}, "hide": {"after": 120}, "x": {}})
+        self.assertFalse(c["fields"]["model"])
+        self.assertTrue(c["fields"]["folder"])
+        self.assertNotIn("bogus", c["fields"])
+        self.assertEqual(c["hide"]["after"], 7200)  # minutes -> s
+        self.assertTrue(overseer.DEFAULT_CONFIG["fields"]["model"])  # defaults untouched
+
+    def test_bad_steps_fall_back(self):
+        c = overseer.merge_config({"colors": {"steps": "red"}})
+        self.assertEqual(c["colors"]["steps"], overseer.DEFAULT_CONFIG["colors"]["steps"])
+        self.assertEqual(overseer.thresholds(c), (300, 3600))
+
+    def test_age_colour_fades(self):
+        steps = [[0, "#000000"], [100, "#ffffff"]]
+        self.assertEqual(overseer.age_colour(0, steps), "#000000")
+        self.assertEqual(overseer.age_colour(50, steps), "#808080")
+        self.assertEqual(overseer.age_colour(999, steps), "#ffffff")
+
+    def test_hide_dead(self):
+        now = time.time()
+        rows = [row(since=now - 10), row(since=now - 9999), row(since=now - 9999, waiting="ok?")]
+        self.assertEqual(len(overseer.hide_dead(rows, 3600)), 2)
+        self.assertEqual(len(overseer.hide_dead(rows, 0)), 3)
+
+    def test_live_reload(self):
+        self.addCleanup(setattr, overseer, "CONFIG", overseer.CONFIG)
+        with tempfile.TemporaryDirectory() as d:
+            overseer.CONFIG = os.path.join(d, "c.toml")
+            overseer._CFG["mtime"] = "unset"
+            self.assertEqual(overseer.config(), overseer.DEFAULT_CONFIG)
+            with open(overseer.CONFIG, "w") as f:
+                f.write("[hide]\nafter = 1\n[colors]\nsteps = [[0, \"#000\"], [5, \"#fff\"]]\n")
+            self.assertEqual(overseer.config()["hide"]["after"], 60)
+            self.assertEqual(overseer.config()["colors"]["steps"][1][0], 300)

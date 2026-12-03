@@ -3,14 +3,15 @@
 
 Row: top = name, busy share (last 30 min), session age, model; bottom = folder + git branch, turns,
 memory, context size, and a timeline of the context produced over 30 min.
-Age colour = prompt-cache window: green < --warn, orange < --limit, red beyond, grey while busy.
+Age colour: fades through the steps in ~/.config/overseer/config.toml (green, yellow at 5 min, red at 1 h,
+brown-black later); grey while busy. The config also picks the fields shown and hides dead sessions.
 A yellow ⚠ (error in the last 30 min) or purple ? (waiting for you) opens a detail line when clicked.
 Click a row to focus its terminal (Konsole, tmux, herdr) or app window.
 
   ./overseer.py          GUI
   ./overseer.py --list   print once to stdout (no GUI)
 
-Themes: dark (default), light, terminal, crt, steampunk, cga, yacht.
+Themes: dark (default), light, terminal, terminal-light, crt, steampunk, cga, yacht.
 Switch live with the ◐ button or right-click > Theme; --theme NAME starts with it.
 
 Account limits bar: see README.
@@ -31,7 +32,16 @@ import traceback
 from datetime import datetime
 from xml.sax.saxutils import escape
 
-from themes import CSS, THEMES, heat, heat_percents, load_theme, save_theme, write_art
+from themes import (
+    CSS,
+    THEMES,
+    age_css,
+    heat,
+    heat_percents,
+    load_theme,
+    save_theme,
+    write_art,
+)
 
 HOME = os.path.expanduser("~")
 # Data dirs of the watched tools: the tool's env variable if set, else its default. The overseer reads ITS OWN
@@ -871,6 +881,120 @@ def all_rows():
     return rows
 
 
+# ---------------------------------------------------------------- config
+CONFIG = os.path.expanduser(os.environ.get("OVERSEER_CONFIG") or "~/.config/overseer/config.toml")
+FIELDS = ("model", "uptime", "busy", "folder", "branch", "memory", "turns", "context", "percent", "chart")
+DEFAULT_CONFIG = {
+    # in the file: minutes; here, after merge_config: seconds. 2nd step = orange, 3rd = red (level names)
+    "colors": {"steps": [[0, "#22c55e"], [300, "#f5c518"], [3600, "#ef4444"], [14400, "#3a1a10"]],
+               "busy": "#3b82f6", "waiting": "#a855f7"},
+    "fields": {**dict.fromkeys(FIELDS, True), "align": "right"},
+    "hide": {"after": 0},  # hide idle sessions (not waiting) after N s; 0 = never
+}
+CONFIG_TEMPLATE = """# Overseer config. Reloaded live: save and the board updates.
+
+[colors]
+# [idle minutes, colour]; between two steps the colour fades.
+# steps 2 and 3 are also the orange / red levels (--list, --next).
+steps = [[0, "#22c55e"], [5, "#f5c518"], [60, "#ef4444"], [240, "#3a1a10"]]
+busy = "#3b82f6"     # working
+waiting = "#a855f7"  # waits for your approval / answer
+
+[fields]  # what each row shows; columns stay aligned when you turn some off
+model = true
+uptime = true
+busy = true      # busy share over 30 min
+folder = true
+branch = true
+memory = true
+turns = true
+context = true
+percent = true   # context % of the window
+chart = true
+align = "right"  # small fields: "right" or "left" (next to the name / folder)
+
+[hide]
+after = 0  # hide idle sessions after N minutes (0 = never)
+"""
+_CFG = {"mtime": None, "cfg": DEFAULT_CONFIG}
+
+
+def merge_config(user):
+    """DEFAULT_CONFIG with the user's sections laid over it (unknown keys ignored)."""
+    out = {k: dict(v) for k, v in DEFAULT_CONFIG.items()}
+    for sec, vals in (user or {}).items():
+        if sec in out and isinstance(vals, dict):
+            out[sec].update({k: v for k, v in vals.items() if k in out[sec]})
+    steps = (user or {}).get("colors", {}).get("steps")
+    if isinstance(steps, list) and steps and all(isinstance(s, list) and len(s) == 2 for s in steps):
+        out["colors"]["steps"] = sorted([m * 60, c] for m, c in steps)  # file: minutes
+    else:
+        out["colors"]["steps"] = DEFAULT_CONFIG["colors"]["steps"]
+    if "after" in (user or {}).get("hide", {}):
+        out["hide"]["after"] = out["hide"]["after"] * 60
+    return out
+
+
+def config():
+    """The config, re-read when the file changes. A broken file prints why and keeps the defaults."""
+    try:
+        mtime = os.stat(CONFIG).st_mtime
+    except OSError:
+        mtime = None
+    if mtime != _CFG["mtime"]:
+        _CFG["mtime"] = mtime
+        _CFG["cfg"] = DEFAULT_CONFIG
+        if mtime is not None:
+            try:
+                import tomllib
+                with open(CONFIG, "rb") as f:
+                    _CFG["cfg"] = merge_config(tomllib.load(f))
+            except (OSError, ValueError, ImportError) as e:
+                print(f"overseer: config {CONFIG} ignored: {e}")
+    return _CFG["cfg"]
+
+
+def ensure_config():
+    """Write the commented template if there is no config yet; returns its path."""
+    if not os.path.exists(CONFIG):
+        os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+        with open(CONFIG, "w") as f:
+            f.write(CONFIG_TEMPLATE)
+    return CONFIG
+
+
+def thresholds(cfg=None):
+    """(warn, limit) seconds: the 2nd and 3rd colour steps."""
+    steps = (cfg or config())["colors"]["steps"]
+    return (steps[1][0] if len(steps) > 1 else 300), (steps[2][0] if len(steps) > 2 else 3600)
+
+
+def _hex(rgb):
+    return "#" + "".join(f"{round(c):02x}" for c in rgb)
+
+
+def _rgb(h):
+    h = h.lstrip("#")
+    h = "".join(c * 2 for c in h) if len(h) == 3 else h
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def age_colour(sec, steps):
+    """'#rrggbb' for an idle age: linear fade between the two steps around it."""
+    if sec <= steps[0][0]:
+        return _hex(_rgb(steps[0][1]))
+    for (a, ca), (b, cb) in itertools.pairwise(steps):
+        if sec < b:
+            t = (sec - a) / (b - a) if b > a else 1
+            return _hex(x + (y - x) * t for x, y in zip(_rgb(ca), _rgb(cb)))
+    return _hex(_rgb(steps[-1][1]))
+
+
+def hide_dead(rows, after):
+    """Drop idle sessions (not busy, not waiting) older than `after` s; 0 keeps all."""
+    return [r for r in rows if not after or r.busy or r.waiting or r.age < after]
+
+
 # ---------------------------------------------------------------- colours
 def level(row, warn, limit):
     if row.busy:
@@ -973,22 +1097,27 @@ def fmt_up(row):
     return "up " + fmt_age(time.time() - row.started) if row.started else ""
 
 
-def fmt_ctx(row):
-    """'156k/475k (33%) ctx' ('' if unknown)."""
+def fmt_ctx(row, percent=True):
+    """'156k/475k (33%) ctx' ('' if unknown); without the window and % if percent is False."""
     if not row.ctx:
         return ""
     return (fmt_tok(row.ctx) + (f"/{fmt_tok(row.window)} ({round(100 * row.ctx / row.window)}%)"
-            if row.window else "") + " ctx")
+            if row.window and percent else "") + " ctx")
 
 
-def fmt_meta(row):
+def fmt_meta(row, fields=None):
     """'1.3 GB · 7 turns · 156k/475k (33%) ctx': memory (a desktop app: the whole app), turns, context size."""
-    return " · ".join(p for p in (fmt_mem(row.pid), f"{row.turns} turns" if row.turns else "", fmt_ctx(row)) if p)
+    f = fields or DEFAULT_CONFIG["fields"]
+    return " · ".join(p for p in (fmt_mem(row.pid) if f["memory"] else "",
+                                  f"{row.turns} turns" if row.turns and f["turns"] else "",
+                                  fmt_ctx(row, f["percent"]) if f["context"] else "") if p)
 
 
-def fmt_where(row):
+def fmt_where(row, fields=None):
     """'~/dir · main*': folder and git branch."""
-    return " · ".join(p for p in (row.cwd.replace(HOME, "~"), git_branch(row.cwd) if row.cwd else "") if p)
+    f = fields or DEFAULT_CONFIG["fields"]
+    return " · ".join(p for p in (row.cwd.replace(HOME, "~") if f["folder"] else "",
+                                  git_branch(row.cwd) if row.cwd and f["branch"] else "") if p)
 
 
 LIMITS = f"{HOME}/.cache/overseer/limits.json"  # written by ~/.claude/statusline.sh (see README)
@@ -1432,16 +1561,21 @@ def run_gui(args):
     def collect():
         """Everything slow (/proc, sqlite, git, files), in the worker thread. Returns what the window shows:
         the rows, with their texts and timeline already computed, so drawing touches no shared state."""
-        rows, total = visible_rows()
+        cfg = config()  # re-read here when the file changed: live reload
+        rows, total = visible_rows(cfg)
         record_history(rows)
+        f = cfg["fields"]
         for r in rows:
-            r.where, r.meta, r.share = fmt_where(r), fmt_meta(r), busy_share(r)
+            r.where, r.share = fmt_where(r, f), busy_share(r)
+            r.parts = [p for p in (fmt_mem(r.pid) if f["memory"] else "",
+                                   f"{r.turns} turns" if r.turns and f["turns"] else "",
+                                   fmt_ctx(r, f["percent"]) if f["context"] else "")]
             r.spark = spark_values(r, SPARK_BARS) if r.ctx else []
         if args.notify:
             notify(rows)
-        return {"rows": rows, "total": total, "limits": fmt_limits() if args.limits else ""}
+        return {"rows": rows, "total": total, "limits": fmt_limits() if args.limits else "", "cfg": cfg}
 
-    frame = {"rows": [], "total": 0, "limits": ""}  # the last collection; read and replaced on the GTK thread only
+    frame = {"rows": [], "total": 0, "limits": "", "cfg": DEFAULT_CONFIG}  # the last collection; read and replaced on the GTK thread only
     collecting_now = threading.Lock()  # held while a collection runs: a tick that finds it taken is skipped
 
     def worker():
@@ -1473,45 +1607,74 @@ def run_gui(args):
         rows, total = frame["rows"], frame["total"]
         # yacht's title bar is dark teak above white rows: its limits need the colours for dark surfaces
         limits_bar.set_markup(heat_percents(frame["limits"], "dark" if cur_theme[0] == "yacht" else cur_theme[0]))
+        cfg = frame["cfg"]
+        f, steps = cfg["fields"], cfg["colors"]["steps"]
+        cw, cl = thresholds(cfg)  # live: a flag wins, else the config as it is now
+        warn_s, limit_s = args.cli_warn or cw, args.cli_limit or cl
+        left = f["align"] == "left"
+
+        def column(box, widget, chars, end_side):
+            """A fixed-width cell: the same field lines up on every row, whatever is turned off."""
+            if chars:
+                widget.set_width_chars(chars)
+                widget.set_max_width_chars(chars)
+                widget.set_ellipsize(3)
+                widget.set_xalign(1 if end_side else 0)
+            (box.pack_end if end_side else box.pack_start)(widget, False, False, 0)
+
         for r in rows:
-            card = css_class(Gtk.Box(spacing=10), "card", level(r, args.warn, args.limit))
+            card = css_class(Gtk.Box(spacing=10), "card", level(r, warn_s, limit_s))
             age = css_class(Gtk.Label(label="busy" if r.busy else fmt_age(r.age)), "age")
             age.set_width_chars(6)
             age.set_valign(Gtk.Align.CENTER)
+            colour = (cfg["colors"]["busy"] if r.busy else cfg["colors"]["waiting"] if r.waiting
+                      else age_colour(r.age, steps))  # idle: fades between the config steps
+            if colour:
+                prov = Gtk.CssProvider()
+                prov.load_from_data(age_css(cur_theme[0], colour).encode())
+                for w in (card, age):
+                    w.get_style_context().add_provider(prov, Gtk.STYLE_PROVIDER_PRIORITY_USER)
             top = Gtk.Box(spacing=6)
             name = css_class(Gtk.Label(label=r.name, xalign=0), "name")
             name.set_ellipsize(3)
-            top.pack_start(name, True, True, 0)
-            if r.model:
-                top.pack_end(css_class(Gtk.Label(label=r.model), "model"), False, False, 0)
+            if left:
+                name.set_width_chars(28)
+                name.set_max_width_chars(28)
+            top.pack_start(name, not left, not left, 0)
             th = cur_theme[0]
             up_sec = time.time() - r.started if r.started else 0
-            share = r.share
-            for markup in (heat("up " + fmt_age(up_sec), up_sec / RED_UP, th) if r.started else "",  # right to left:
-                           heat_percents(share, th) if share else ""):  # model, up, busy
-                if markup:
-                    label = css_class(Gtk.Label(), "cwd")
-                    label.set_markup(markup)
-                    top.pack_end(label, False, False, 0)
-            if recent_error(r) or r.waiting:  # sign (left of busy): ⚠ error, ? waits for you; click to show / hide
+            cells = []  # (widget, width) from the name outwards: busy, up, model
+            if f["busy"]:
+                cells.append((Gtk.Label(), 9, heat_percents(r.share, th) if r.share else ""))
+            if f["uptime"]:
+                cells.append((Gtk.Label(), 9, heat("up " + fmt_age(up_sec), up_sec / RED_UP, th) if r.started else ""))
+            if f["model"]:
+                cells.append((Gtk.Label(), 18, escape(r.model or "")))
+            for w, chars, markup in (cells if left else reversed(cells)):
+                css_class(w, "model" if chars == 18 else "cwd").set_markup(markup)
+                column(top, w, chars, not left)
+            if recent_error(r) or r.waiting:  # sign: ⚠ error, ? waits for you; click to show / hide
                 warn = css_class(Gtk.Button(label="⚠" if recent_error(r) else "?"), "plus",
                                  "err" if recent_error(r) else "ask")
                 warn.set_relief(Gtk.ReliefStyle.NONE)
                 wkey = tuple(row_key(r))
                 warn.connect("clicked", lambda _b, k=wkey: toggle(k))
-                top.pack_end(warn, False, False, 0)
+                (top.pack_start if left else top.pack_end)(warn, False, False, 0)
             bottom = Gtk.Box(spacing=6)
             where = css_class(Gtk.Label(label=r.where, xalign=0), "cwd")
             where.set_ellipsize(1)
-            bottom.pack_start(where, True, True, 0)
-            chart = spark_area(r.spark)  # rightmost: all charts line up
-            bottom.pack_end(chart, False, False, 0)
-            if r.meta:
-                meta = css_class(Gtk.Label(), "cwd")
-                shades = {fmt_ctx(r): (r.ctx or 0) / RED_CTX, f"{r.turns} turns": (r.turns or 0) / RED_TURNS}
-                meta.set_markup(" · ".join(
-                    heat(p, shades[p], th) if p in shades and p else escape(p) for p in r.meta.split(" · ")))
-                bottom.pack_end(meta, False, False, 0)
+            if left:
+                where.set_width_chars(28)
+                where.set_max_width_chars(28)
+            bottom.pack_start(where, not left, not left, 0)
+            if f["chart"]:
+                bottom.pack_end(spark_area(r.spark), False, False, 0)  # rightmost: all charts line up
+            shades = {fmt_ctx(r, f["percent"]): (r.ctx or 0) / RED_CTX, f"{r.turns} turns": (r.turns or 0) / RED_TURNS}
+            cells = [(p, w) for p, w, on in zip(r.parts, (7, 9, 24), (f["memory"], f["turns"], f["context"])) if on]
+            for p, chars in (cells if left else reversed(cells)):
+                label = css_class(Gtk.Label(), "cwd")
+                label.set_markup(heat(p, shades[p], th) if p in shades and p else escape(p))
+                column(bottom, label, chars, not left)
             text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             text.pack_start(top, False, False, 0)
             text.pack_start(bottom, False, False, 0)
@@ -1629,6 +1792,9 @@ def run_gui(args):
         parent = Gtk.MenuItem(label="Theme")
         parent.set_submenu(theme_menu())
         menu.append(parent)
+        item = Gtk.MenuItem(label="Edit config…")
+        item.connect("activate", lambda _i: subprocess.Popen(["xdg-open", ensure_config()]))
+        menu.append(item)
         if menu.get_children():
             menu.show_all()
             menu.popup_at_pointer(event)
@@ -1669,10 +1835,12 @@ def save_hidden(keys):
     os.replace(HIDDEN + ".tmp", HIDDEN)
 
 
-def visible_rows():
+def visible_rows(cfg=None):
+    """Rows not hidden by hand nor dead for longer than [hide] after; and the total count."""
     hidden = load_hidden()
     rows = all_rows()
-    return [r for r in rows if row_key(r) not in hidden], len(rows)
+    keep = hide_dead([r for r in rows if row_key(r) not in hidden], (cfg or config())["hide"]["after"])
+    return keep, len(rows)
 
 
 def next_row(rows, limit):
@@ -1688,8 +1856,8 @@ def next_row(rows, limit):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("--warn", type=int, default=240, help="orange after N s idle (default 240)")
-    ap.add_argument("--limit", type=int, default=300, help="red after N s idle (default 300)")
+    ap.add_argument("--warn", type=int, default=0, help="orange after N s idle (default: config, 300)")
+    ap.add_argument("--limit", type=int, default=0, help="red after N s idle (default: config, 3600)")
     ap.add_argument("--interval", type=int, default=10, help="refresh period in s (default 10)")
     ap.add_argument("--no-notify", dest="notify", action="store_false",
                     help="no desktop notification when a session finishes or waits for you")
@@ -1700,10 +1868,14 @@ def main():
     ap.add_argument("--next", action="store_true",
                     help="focus the session to handle next (waiting for you, else cache closest to expiry)")
     args = ap.parse_args()
+    ensure_config()  # the file is there to be found and edited
+    args.cli_warn, args.cli_limit = args.warn, args.limit
+    cw, cl = thresholds()
+    args.warn, args.limit = args.warn or cw, args.limit or cl
     if args.focus:
         print(focus_session(args.focus))
     elif args.next:
-        r = next_row(visible_rows()[0], args.limit)
+        r = next_row(visible_rows()[0], args.warn)  # the prompt cache lasts ~5 min: the 1st colour step
         print(f"{r.name} ({'busy' if r.busy else fmt_age(r.age)}): {focus_row(r)}" if r
               else "no idle session")
     elif args.list:

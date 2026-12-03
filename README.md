@@ -48,7 +48,7 @@ An empty board (or an empty `--list`) means no session is running: start Claude 
 | Colour / sign | Meaning |
 |---|---|
 | grey | the agent is working |
-| green → orange → red | idle since: under `--warn` (4 min), under `--limit` (5 min), beyond. Tracks the prompt cache window: past red, the next prompt pays the full context again |
+| green → yellow → red → brown | idle since: fades green to yellow over 5 min (the prompt cache window), to red at 1 h, then towards brown-black. Steps set in the config |
 | purple `?` | the agent waits for you (permission prompt, question). Click it to see what for |
 | yellow `⚠` | an API error in the last 30 min. Click it to read it |
 
@@ -58,7 +58,7 @@ A desktop notification pops up when a session finishes or starts waiting for you
 
 - **Click a row**: the terminal tab, pane or app window of that session comes to the front. This changes the focused window, on purpose.
 - **Right-click a row**: hide that session until its process ends, or pick a theme.
-- **◐ button**: next theme. Themes: dark, light, terminal, crt, steampunk, cga, yacht.
+- **◐ button**: next theme. Themes: dark, light, terminal, terminal-light, crt, steampunk, cga, yacht.
 
 | steampunk | yacht |
 |---|---|
@@ -68,8 +68,8 @@ A desktop notification pops up when a session finishes or starts waiting for you
 
 | Option | Default | Effect |
 |---|---|---|
-| `--warn N` | 240 | orange after N s idle |
-| `--limit N` | 300 | red after N s idle |
+| `--warn N` | config (300) | orange level after N s idle |
+| `--limit N` | config (3600) | red level after N s idle |
 | `--interval N` | 10 | refresh every N s |
 | `--theme NAME` | last one picked | start with this theme |
 | `--no-notify` | | no desktop notification |
@@ -77,6 +77,14 @@ A desktop notification pops up when a session finishes or starts waiting for you
 | `--list` | | print once and exit |
 | `--next` | | focus the session waiting for you, else the one closest to losing its cache. Bind it to a keyboard shortcut |
 | `--focus PID` | | focus the terminal tab or app window of process PID and exit |
+
+### Config
+
+`~/.config/overseer/config.toml` (created with comments on first run; right-click > *Edit config…* opens it). Reloaded live.
+
+- `[colors] steps`: `[idle minutes, colour]`, faded in between; `busy`, `waiting` (approval) colours.
+- `[fields]`: turn each field on/off (model, uptime, busy, folder, branch, memory, turns, context, percent, chart); `align = "left"` or `"right"`. Columns stay aligned.
+- `[hide] after`: hide idle sessions after N minutes (0 = never).
 
 ## Supported tools
 

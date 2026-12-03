@@ -10,7 +10,7 @@ HOME = os.path.expanduser("~")
 
 
 HEAT_STEPS = 12  # colour levels between green (0) and red (1)
-HEAT_LIGHT_THEMES = {"light", "yacht"}  # light surfaces get darker colours
+HEAT_LIGHT_THEMES = {"light", "yacht", "terminal-light"}  # light surfaces get darker colours
 HEAT_OFF_THEMES = {"cga"}  # the 4-colour theme keeps its 4 colours
 
 
@@ -23,6 +23,7 @@ def _heat_palette(light, sat):
 
 
 HEAT = {"dark": _heat_palette(0.62, 0.80), "light": _heat_palette(0.33, 0.85),
+        "terminal-light": _heat_palette(0.33, 0.85),
         "yacht": _heat_palette(0.27, 0.95)}  # white panels on a bright deck: darker still
 
 
@@ -293,7 +294,7 @@ list row:hover .card { background: #fafafa; border-color: #d4d4d8; }
 * { font-family: "Ubuntu Sans Mono", monospace; }
 window, list, list row { background: #000000; }
 headerbar { background: #000000; border: none; box-shadow: none; }
-headerbar .title { color: #d0d0d0; } headerbar .subtitle { color: #707070; }
+headerbar .title { color: #d0d0d0; } headerbar .subtitle { color: #c8c8c8; }
 headerbar button { color: #707070; } headerbar button:hover { background: #1a1a1a; }
 .card { margin: 0; padding: 3px 10px; border: none; border-radius: 0; background: #000000; }
 list row:hover .card { background: #111111; }
@@ -309,6 +310,30 @@ list row:hover .card { background: #111111; }
 .late .age { color: #ff5f5f; background: none; }
 .wait .age { color: #d787ff; background: none; }
 .busy .age { color: #5fafff; background: none; }
+.ok, .warn, .late, .wait, .busy { border-left-color: transparent; }
+""",
+    # white terminal, compact: like terminal, less height
+    "terminal-light": """
+.age { font-size: 11px; }
+* { font-family: "Ubuntu Sans Mono", monospace; font-size: 11px; }
+window, list, list row { background: #ffffff; }
+headerbar { background: #ffffff; border: none; box-shadow: none; }
+headerbar .title { color: #202020; } headerbar .subtitle { color: #202020; }
+headerbar button { color: #707070; } headerbar button:hover { background: #e8e8e8; }
+.card { margin: 0; padding: 0 8px; border: none; border-radius: 0; background: #ffffff; }
+list row:hover .card { background: #f0f0f0; }
+.name { color: #000000; font-weight: 700; }
+.cwd, .chart { color: #5a5a5a; }
+.plus { color: #5a5a5a; } .plus:hover { background: #e8e8e8; } .plus.err { color: #a06a00; }
+.plus.ask { color: #8a2fc0; }
+.badge { color: #5a5a5a; background: #ffffff; border: none; border-radius: 0; padding: 0; }
+.model { color: #1f5fb0; background: none; border-radius: 0; padding: 0 6px; }
+.age { background: none; border-radius: 0; padding: 0 6px; }
+.ok   .age { color: #1a8a1a; background: none; }
+.warn .age { color: #a07a00; background: none; }
+.late .age { color: #c02020; background: none; }
+.wait .age { color: #8a2fc0; background: none; }
+.busy .age { color: #1f5fb0; background: none; }
 .ok, .warn, .late, .wait, .busy { border-left-color: transparent; }
 """,
     # green phosphor terminal: scanlines, glow, and a short colour-split glitch every few seconds
@@ -477,6 +502,39 @@ list row:hover .card { background-image: linear-gradient(to bottom, #12325a, #12
 }
 THEMES = {k: v.replace("@SCAN@", SCAN)
                 .replace("@ART@", f"file://{ART_DIR}") for k, v in THEMES.items()}
+# The idle-age chip: the config colour goes to the text and the left tab; the chip keeps one fill per theme.
+# (fill, surface): fill "tint" = the colour at low alpha, None = the theme's own; surface sets the text contrast.
+AGE_CHIP = {"dark": ("tint", "dark"), "crt": ("tint", "dark"), "terminal": (None, "dark"),
+            "steampunk": (None, "dark"), "cga": ("#000000", "dark"), "yacht": ("#0b1a2c", "dark"),
+            "light": ("#e4e4e7", "light"), "terminal-light": (None, "light")}
+
+
+def readable(colour, surface):
+    """The colour mixed towards white (dark surface) or black (light one) until it reads well."""
+    rgb = [int(colour[i:i + 2], 16) for i in (1, 3, 5)]
+    lum = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255
+    if surface == "dark" and lum < 0.45:
+        t = (0.45 - lum) / (1 - lum)
+        rgb = [c + (255 - c) * t for c in rgb]
+    elif surface == "light" and lum > 0.45:
+        t = (lum - 0.45) / lum
+        rgb = [c * (1 - t) for c in rgb]
+    return "#" + "".join(f"{round(c):02x}" for c in rgb)
+
+
+def age_css(theme, colour):
+    """CSS for one idle row: tab in the config colour, chip text readable on the theme's fixed chip fill."""
+    fill, surface = AGE_CHIP.get(theme, ("tint", "dark"))
+    text = readable(colour, surface)
+    bg = ""
+    if fill == "tint":
+        r, g, b = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+        bg = f" background: rgba({r},{g},{b},0.18);"
+    elif fill:
+        bg = f" background-color: {fill};"
+    return f".card {{ border-left-color: {colour}; }} .age {{ color: {text};{bg} }}"
+
+
 THEME_FILE = f"{HOME}/.cache/overseer/theme"
 
 
