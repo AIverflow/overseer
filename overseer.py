@@ -27,6 +27,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -267,7 +268,7 @@ def claude_error(tail):
 
 
 def desktop_title(session_id):
-    """(title, model) the Claude Desktop Code tab stores for CLI session `session_id`."""
+    """(title, model, id) the Claude Desktop Code tab stores for CLI session `session_id`; id is its local_... name."""
     for path in glob.glob(f"{HOME}/.config/Claude/claude-code-sessions/*/*/local_*.json"):
         try:
             with open(path) as f:
@@ -275,8 +276,8 @@ def desktop_title(session_id):
         except (OSError, ValueError):
             continue
         if d.get("cliSessionId") == session_id:
-            return d.get("title") or "", d.get("model") or ""
-    return "", ""
+            return d.get("title") or "", d.get("model") or "", d.get("sessionId") or ""
+    return "", "", ""
 
 
 def claude_rows():
@@ -303,11 +304,13 @@ def claude_rows():
         ts = (d.get("statusUpdatedAt") or d.get("updatedAt") or d["startedAt"]) / 1000
         cwd = d.get("cwd", "")
         name, model = d.get("name") or os.path.basename(cwd), ""
-        kind = "claude"
+        kind, url = "claude", None
         if str(d.get("entrypoint", "")).startswith("claude-desktop"):  # Code tab of the desktop app
             kind = "claude-desktop"
-            title, model = desktop_title(d.get("sessionId", ""))
+            title, model, local_id = desktop_title(d.get("sessionId", ""))
             name = title or name
+            # the app's deep link that opens exactly this session (its window alone shows whichever tab was last)
+            url = f"claude://code/continue?session={local_id}" if local_id.startswith("local_") else None
         tmodel, ctx, turns, err, ended, replied = claude_transcript(d.get("sessionId", ""))
         if mode == "bg" and not (tmodel or ctx or turns):  # a spare worker nobody uses yet
             continue
@@ -322,7 +325,7 @@ def claude_rows():
         row = Row(kind, name, cwd, pid, busy, since, d.get("status", "") if busy else "",
                   model or tmodel, ctx=ctx, started=started, turns=turns, error=err,
                   # permission prompt, question, open dialog...
-                  waiting=d.get("waitingFor") or "input" if d.get("status") == "waiting" else "")
+                  waiting=d.get("waitingFor") or "input" if d.get("status") == "waiting" else "", url=url)
         # the job id names the job (parkedJobId points to it); it differs from the session id once forked
         row.bg_short = (d.get("jobId") or d.get("sessionId", "")[:8]) if mode == "bg" else None
         rows.append(row)
@@ -596,7 +599,7 @@ def hermes_desktop_rows():
                     rows.append(Row("hermes-desktop", f"{prof} · {title or 'new chat'}", cwd or "",
                                     app, bool(m) and msg_busy(m[1], m[2]), since, model=model or "",
                                     ctx=hermes_ctx(mc), started=t0, turns=hermes_turns(con, sid),
-                                    error=hermes_error(db, sid)))
+                                    error=hermes_error(db, sid), url=f"hermes://open/{sid}"))
             con.close()
         except sqlite3.Error:
             pass
@@ -616,9 +619,11 @@ def hermes_assign(db, procs):
         # the whole profile unreadable, so the filter is only added when it exists.
         cols = {r[1] for r in con.execute("PRAGMA table_info(sessions)")}
         desktop = " AND COALESCE(s.created_source, '') != 'desktop'" if "created_source" in cols else ""
+        # newer Hermes writes source 'local' and the origin in created_source
+        local = " OR (s.source = 'local' AND s.created_source = 'cli')" if "created_source" in cols else ""
         sessions = con.execute(
             "SELECT s.id, s.started_at, s.cwd, MAX(m.timestamp) FROM sessions s JOIN messages m ON m.session_id = s.id "
-            f"WHERE s.source IN ('cli', 'desktop', 'gui'){desktop} "
+            f"WHERE (s.source IN ('cli', 'desktop', 'gui'){local}){desktop} "
             "GROUP BY s.id HAVING MAX(m.timestamp) >= ?", (min(p[1] for p in procs) - 5,)).fetchall()
         con.close()
     except sqlite3.Error:
@@ -1748,12 +1753,23 @@ def raise_window(pid, hint="", ordinal=-1):
     return raise_wayland(chain, hint, ordinal)
 
 
-def open_url(url):
-    """Hand a deep link to the desktop app (it raises its window and opens the target). Returns a status string."""
-    if m := missing("xdg-open"):
+def open_url(url, app=None):
+    """Hand a deep link to the desktop app (it raises its window and opens the target). Returns a status string.
+    `app`: pid of an app that registers no handler for its links (Hermes on Linux): its own binary is started
+    again with the link, and that second launch hands the link to the running app, then exits."""
+    if app:
+        try:
+            with open(f"/proc/{app}/cmdline", "rb") as f:
+                cmd = [os.fsdecode(a) for a in f.read().split(b"\0") if a]
+            cmd[0] = os.readlink(f"/proc/{app}/exe")
+        except (OSError, IndexError):
+            return "app gone"
+    elif m := missing("xdg-open"):
         return needs(m)
+    else:
+        cmd = ["xdg-open"]
     try:
-        subprocess.run(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        subprocess.run(cmd + [url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
         return "ok (opened in app)"
     except (OSError, subprocess.SubprocessError) as e:
         return f"error: {e}"
@@ -1855,10 +1871,22 @@ def window_guess(rows, row, table=None):
     return next((i for i, x in enumerate(siblings) if x is row), -1)
 
 
+def close_session(r):
+    """SIGTERM the CLI of row `r`: Claude runs its SessionEnd hooks, Hermes its memory shutdown (its gateway
+    closes the session itself a little later). Desktop app rows are never closed. Returns a status string."""
+    if r.kind.endswith("-desktop"):
+        return "app: not closed"
+    try:
+        os.kill(r.pid, signal.SIGTERM)
+        return "closed"
+    except OSError as e:
+        return f"close failed: {e.strerror}"
+
+
 def focus_row(r, window_ordinal=-1):
     """Bring the session of row `r` to the front. Returns a `Raise`."""
     if r.url:
-        return Raise(open_url(r.url))
+        return Raise(open_url(r.url, r.pid if r.kind == "hermes-desktop" else None))
     if r.detached:
         return Raise(f"background session, no terminal (claude attach {r.name})")
     return focus_session(r.focus_pid or r.pid, window_ordinal)
@@ -2068,6 +2096,9 @@ def run_gui(args):
         cw, cl = thresholds(cfg)  # live: a flag wins, else the config as it is now
         warn_s, limit_s = args.cli_warn or cw, args.cli_limit or cl
         left = f["align"] == "left"
+        # memory, turns, context: each as wide as its longest text on the board, so the cells line up and sit
+        # against the chart (a fixed width left a gap wherever the context has no window size)
+        part_w = [max((len(r.parts[i]) for r in rows), default=0) for i in range(3)]
 
         def column(box, widget, chars, end_side):
             """A fixed-width cell: the same field lines up on every row, whatever is turned off."""
@@ -2126,7 +2157,7 @@ def run_gui(args):
             if f["chart"]:
                 bottom.pack_end(spark_area(r.spark), False, False, 0)  # rightmost: all charts line up
             shades = {fmt_ctx(r, f["percent"]): (r.ctx or 0) / RED_CTX, f"{r.turns} turns": (r.turns or 0) / RED_TURNS}
-            cells = [(p, w) for p, w, on in zip(r.parts, (7, 9, 24), (f["memory"], f["turns"], f["context"])) if on]
+            cells = [(p, w) for p, w, on in zip(r.parts, part_w, (f["memory"], f["turns"], f["context"])) if on]
             for p, chars in (cells if left else reversed(cells)):
                 label = css_class(Gtk.Label(), "cwd")
                 label.set_markup(heat(p, shades[p], th) if p in shades and p else escape(p))
@@ -2296,6 +2327,10 @@ def run_gui(args):
                 pick = Gtk.MenuItem(label="Window of this terminal")
                 pick.set_submenu(sub)
                 menu.append(pick)
+            if not r.kind.endswith("-desktop"):
+                item = Gtk.MenuItem(label="Close session…")
+                item.connect("activate", lambda _i: confirm_close(r))
+                menu.append(item)
         if load_hidden():
             item = Gtk.MenuItem(label="Show hidden sessions")
             item.connect("activate", lambda _i: show_all_hidden())
@@ -2311,6 +2346,15 @@ def run_gui(args):
             menu.popup_at_pointer(event)
         menu_ref[0] = menu  # keep a reference while it is open
         return True
+
+    def confirm_close(r):
+        dialog = Gtk.MessageDialog(transient_for=win, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                   buttons=Gtk.ButtonsType.OK_CANCEL, text=f"Close {r.name}?")
+        dialog.format_secondary_text(f"{r.kind} · pid {r.pid} gets SIGTERM, as when its terminal closes.")
+        ok = dialog.run() == Gtk.ResponseType.OK
+        dialog.destroy()
+        if ok:
+            show_status(close_session(r))
 
     menu_ref = [None]
     listbox.connect("row-activated", on_click)

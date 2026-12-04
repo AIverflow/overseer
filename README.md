@@ -85,6 +85,18 @@ To add one, in `overseer.py`:
 
 Terminals we know of and why they are not in yet: WezTerm (`wezterm cli list --format json` and `activate-pane --pane-id` exist, but no stable release since feb 2024), foot and alacritty (no tabs: tmux already covers them), GNOME Console, Ghostty and Ptyxis (tabs, but no channel to select one). If you use one of them and it does have the two pieces above, the PR is a few dozen lines.
 
+## Desktop apps: what a click opens
+
+A desktop app shows one window for all its sessions, so a click opens the right session only when the app has a deep link for it:
+
+| App | What a click does | How | Click tested on |
+|---|---|---|---|
+| Claude desktop (Code tab) | opens the right session | `claude://code/continue?session=local_<id>` | 5.11492.5 |
+| ChatGPT desktop (Codex) | opens the right thread | `codex://threads/<id>` | 26.1117.31558 |
+| Hermes desktop | opens the right conversation | `hermes://open/<session id>`, handed to the running app by starting its binary again (it registers no link handler on Linux) | v0.23.5 |
+
+All three are tested on Linux (Ubuntu 24.04). Any other app raises its window only. Your app has a deep link we do not use, or you tested on another app version or OS: a PR is welcome. Set `url=` on its row (see `codex_row`) and say in the PR which app version you tested.
+
 ## Use
 
 ```bash
@@ -160,7 +172,7 @@ Config folders follow each tool's own variable when it is set in the environment
 | Not Linux | does not run (reads `/proc`) |
 | Konsole, kitty, tmux, herdr | a click selects the right tab or pane and raises the window (see [Terminals](#terminals-what-a-click-can-select)) |
 | GNOME Terminal and every other terminal | a click raises the terminal window, not the right tab: GNOME Terminal keeps every tab inside one window and exposes no page number, so nothing outside it can tell which tab holds a session. Put tmux inside it, or see [Adding your terminal](#adding-your-terminal-prs-welcome). Tools that do expose it (zellij's `focus-pane-id`, WezTerm's `activate-pane`) are not wired yet: a PR is welcome |
-| Desktop apps | a click raises the app window, and opens the session when the app has a link for it |
+| Desktop apps | a click opens the right session in Claude, ChatGPT (Codex) and Hermes desktop; any other app only raises its window (see [Desktop apps](#desktop-apps-what-a-click-opens)) |
 | Wayland | the board runs on XWayland to stay on top; a click raises a window through the GNOME extension (see Wayland above), `kdotool`, `swaymsg` or `hyprctl`; without one of them it says so. A Wayland session with no XWayland cannot stay above other windows |
 | Sessions inside Docker or another container | ignored |
 | "Waits for you" for Hermes and OpenCode | a guess from the last messages; can be wrong |

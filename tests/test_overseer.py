@@ -168,6 +168,46 @@ class HermesAssign(unittest.TestCase):
             con.close()
             self.assertEqual(overseer.hermes_assign(db, [(11, 990, "/proj")]), {11: "s-new"})
 
+    def test_local_source(self):
+        """Hermes now writes source 'local' and puts the origin in created_source: a 'cli' one is a CLI session,
+        a 'desktop' one belongs to the desktop app."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "state.db")
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE sessions (id TEXT, started_at REAL, cwd TEXT, source TEXT, created_source TEXT)")
+            con.execute("CREATE TABLE messages (session_id TEXT, timestamp REAL)")
+            for sid, created in (("s-cli", "cli"), ("s-app", "desktop")):
+                con.execute("INSERT INTO sessions VALUES (?, 1000, '/proj', 'local', ?)", (sid, created))
+                con.execute("INSERT INTO messages VALUES (?, 1500)", (sid,))
+            con.commit()
+            con.close()
+            self.assertEqual(overseer.hermes_assign(db, [(11, 990, "/proj")]), {11: "s-cli"})
+
+
+class OpenUrl(unittest.TestCase):
+    def test_app_relaunch(self):
+        """An app with no link handler gets the link through a second launch of its own binary and flags."""
+        app = subprocess.Popen(["sleep", "60", "--flag"])
+        try:
+            with mock.patch.object(overseer.subprocess, "run") as run:
+                self.assertEqual(overseer.open_url("hermes://open/s1", app.pid), "ok (opened in app)")
+            self.assertEqual(run.call_args[0][0],
+                             [os.readlink(f"/proc/{app.pid}/exe"), "60", "--flag", "hermes://open/s1"])
+        finally:
+            app.kill()
+            app.wait()
+        self.assertEqual(overseer.open_url("hermes://open/s1", app.pid), "app gone")
+
+
+class CloseSession(unittest.TestCase):
+    def test_sigterm_cli_never_app(self):
+        p = subprocess.Popen(["sleep", "60"])
+        row = overseer.Row("hermes", "x", "/", p.pid, False, 0)
+        self.assertEqual(overseer.close_session(row), "closed")
+        self.assertEqual(p.wait(timeout=5), -15)
+        app = overseer.Row("claude-desktop", "x", "/", os.getpid(), False, 0)
+        self.assertEqual(overseer.close_session(app), "app: not closed")
+
 
 class ClaudeJobs(unittest.TestCase):
     """claude_rows() on a fake CLAUDE_CONFIG_DIR; the pid files point to real `sleep` processes."""
