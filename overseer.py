@@ -606,6 +606,19 @@ def hermes_desktop_rows():
     return rows
 
 
+def hermes_tty_session(db, pid, started):
+    """Session id the CLI `pid` works on, from the file Hermes keeps per terminal
+    (<profile>/terminal-sessions/tty-dev-pts-N, rewritten on /new), or None when absent or older than the process."""
+    try:
+        tty = os.readlink(f"/proc/{pid}/fd/0")
+        name = "tty-" + tty.strip("/").replace("/", "-")
+        with open(os.path.join(os.path.dirname(db), "terminal-sessions", name)) as f:
+            d = json.load(f)
+        return d["session_id"] if d.get("ts", 0) >= started - 5 else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def hermes_assign(db, procs):
     """{pid: session id}: the session each CLI process (pid, start epoch, cwd) of one profile db works on.
     Several CLIs share the db and often the folder, and Hermes records no pid per session, so:
@@ -639,9 +652,16 @@ def hermes_assign(db, procs):
                            else max(own, key=lambda x: x[3]))
             claimed.add(chosen[pid][0])
     for n in sorted((x for x in sessions if not x[2] and x[0] not in claimed), key=lambda x: x[1]):
-        cands = [pid for pid, started, _ in procs
-                 if n[3] >= started - 5 and (pid not in chosen or chosen[pid][3] <= n[1] + 5)]
-        if cands:
+        # A fresh process with no session yet whose start is near this session's birth owns it: Hermes may date
+        # a session up to a couple of minutes before its process shows up.
+        fresh = [pid for pid, started, _ in procs if pid not in chosen and abs(n[1] - started) <= 120]
+        cands = fresh or [pid for pid, started, _ in procs
+                          if n[3] >= started - 5 and (pid not in chosen or chosen[pid][3] <= n[1] + 5)]
+        if fresh:
+            pid = min(fresh, key=lambda c: abs(n[1] - next(st for q, st, _ in procs if q == c)))
+            chosen[pid] = n
+            claimed.add(n[0])
+        elif cands:
             pid = max(cands, key=lambda c: chosen[c][3] if c in chosen else 0)
             chosen[pid] = n
             claimed.add(n[0])
@@ -659,6 +679,9 @@ def hermes_rows():
     rows = []
     for db, plist in procs.items():
         mine = hermes_assign(db, plist) if db else {}
+        # the per-terminal file is exact: it beats the guess, and a session it pins is no other CLI's
+        exact = {pid: sid for pid, started, _ in plist if db and (sid := hermes_tty_session(db, pid, started))}
+        mine = {pid: sid for pid, sid in mine.items() if sid not in exact.values()} | exact
         profile = "default"
         m = re.search(r"/profiles/([^/]+)/state\.db$", db or "")
         if m:
@@ -2046,7 +2069,7 @@ def run_gui(args):
         """Everything slow (/proc, sqlite, git, files), in the worker thread. Returns what the window shows:
         the rows, with their texts and timeline already computed, so drawing touches no shared state."""
         cfg = config()  # re-read here when the file changed: live reload
-        rows, total = visible_rows(cfg)
+        rows, total = visible_rows(cfg, show_idle[0])
         record_history(rows)
         f = cfg["fields"]
         for r in rows:
@@ -2059,6 +2082,7 @@ def run_gui(args):
             notify(rows)
         return {"rows": rows, "total": total, "limits": fmt_limits() if args.limits else "", "cfg": cfg}
 
+    show_idle = [False]  # "Show hidden sessions" also turns idle-hiding off, until "Hide idle sessions again"
     frame = {"rows": [], "total": 0, "limits": "", "cfg": DEFAULT_CONFIG}  # the last collection; read and replaced on the GTK thread only
     collecting_now = threading.Lock()  # held while a collection runs: a tick that finds it taken is skipped
 
@@ -2263,6 +2287,7 @@ def run_gui(args):
 
     def show_all_hidden():
         save_hidden([])
+        show_idle[0] = True  # the idle-hidden ones too: they are in the "N hidden" count
         tick()  # the hidden rows are not in the last collection: collect again (skipped if one is running)
 
     def pick_theme(name):
@@ -2331,9 +2356,13 @@ def run_gui(args):
                 item = Gtk.MenuItem(label="Close session…")
                 item.connect("activate", lambda _i: confirm_close(r))
                 menu.append(item)
-        if load_hidden():
+        if load_hidden() or frame["total"] > len(frame["rows"]):
             item = Gtk.MenuItem(label="Show hidden sessions")
             item.connect("activate", lambda _i: show_all_hidden())
+            menu.append(item)
+        if show_idle[0] and frame["cfg"]["hide"]["after"]:
+            item = Gtk.MenuItem(label="Hide idle sessions again")
+            item.connect("activate", lambda _i: (show_idle.__setitem__(0, False), tick()))
             menu.append(item)
         parent = Gtk.MenuItem(label="Theme")
         parent.set_submenu(theme_menu())
@@ -2450,11 +2479,12 @@ def remember_window(learned, key, index, count):
     return True
 
 
-def visible_rows(cfg=None):
-    """Rows not hidden by hand nor dead for longer than [hide] after; and the total count."""
+def visible_rows(cfg=None, show_idle=False):
+    """Rows not hidden by hand nor dead for longer than [hide] after (unless show_idle); and the total count."""
     hidden = load_hidden()
     rows = all_rows()
-    keep = hide_dead([r for r in rows if row_key(r) not in hidden], (cfg or config())["hide"]["after"])
+    after = 0 if show_idle else (cfg or config())["hide"]["after"]
+    keep = hide_dead([r for r in rows if row_key(r) not in hidden], after)
     return keep, len(rows)
 
 

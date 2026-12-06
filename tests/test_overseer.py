@@ -168,6 +168,37 @@ class HermesAssign(unittest.TestCase):
             con.close()
             self.assertEqual(overseer.hermes_assign(db, [(11, 990, "/proj")]), {11: "s-new"})
 
+    def test_session_born_just_before_a_fresh_process(self):
+        """Hermes can date a session ~1.5 min before its process: it goes to that fresh process, not to an
+        older CLI whose own session went quiet earlier (that one just did /new)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "state.db")
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE sessions (id TEXT, started_at REAL, cwd TEXT, source TEXT, created_source TEXT)")
+            con.execute("CREATE TABLE messages (session_id TEXT, timestamp REAL)")
+            for sid, started, last, cwd in (("s-old", 1000, 1500, "/proj"), ("s-new", 1600, 1700, None),
+                                            ("s-fresh", 5000, 5300, None)):
+                con.execute("INSERT INTO sessions VALUES (?, ?, ?, 'cli', NULL)", (sid, started, cwd))
+                con.execute("INSERT INTO messages VALUES (?, ?)", (sid, last))
+            con.commit()
+            con.close()
+            self.assertEqual(overseer.hermes_assign(db, [(11, 990, "/proj"), (22, 5098, "/proj")]),
+                             {11: "s-new", 22: "s-fresh"})
+
+    def test_tty_session_file(self):
+        """Hermes writes the current session of each terminal to terminal-sessions/tty-dev-pts-N."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "state.db")
+            os.mkdir(os.path.join(tmp, "terminal-sessions"))
+            tty = os.readlink("/proc/self/fd/0") if os.path.exists("/proc/self/fd/0") else ""
+            if not tty.startswith("/dev/"):
+                self.skipTest("stdin is not a terminal")
+            path = os.path.join(tmp, "terminal-sessions", "tty-" + tty.strip("/").replace("/", "-"))
+            with open(path, "w") as f:
+                json.dump({"session_id": "s-tty", "ts": 1000}, f)
+            self.assertEqual(overseer.hermes_tty_session(db, os.getpid(), 990), "s-tty")
+            self.assertIsNone(overseer.hermes_tty_session(db, os.getpid(), 2000))  # older than the process
+
     def test_local_source(self):
         """Hermes now writes source 'local' and puts the origin in created_source: a 'cli' one is a CLI session,
         a 'desktop' one belongs to the desktop app."""
@@ -993,6 +1024,17 @@ class Config(unittest.TestCase):
         rows = [row(since=now - 10), row(since=now - 9999), row(since=now - 9999, waiting="ok?")]
         self.assertEqual(len(overseer.hide_dead(rows, 3600)), 2)
         self.assertEqual(len(overseer.hide_dead(rows, 0)), 3)
+
+    def test_show_idle_brings_back_idle_hidden(self):
+        """The "N hidden" count includes idle-hidden rows: "Show hidden sessions" must bring them back."""
+        now = time.time()
+        rows = [row(since=now - 10), row(since=now - 9999)]
+        for name, value in (("all_rows", lambda: rows), ("load_hidden", list)):
+            self.addCleanup(setattr, overseer, name, getattr(overseer, name))
+            setattr(overseer, name, value)
+        cfg = {"hide": {"after": 3600}}
+        self.assertEqual(len(overseer.visible_rows(cfg)[0]), 1)
+        self.assertEqual(overseer.visible_rows(cfg, show_idle=True), (rows, 2))
 
     def test_live_reload(self):
         self.addCleanup(setattr, overseer, "CONFIG", overseer.CONFIG)
