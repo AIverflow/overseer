@@ -1,4 +1,5 @@
 """Unit tests for overseer.py: pure helpers, with fixtures built in temp folders (no /proc, no real home)."""
+import io
 import json
 import os
 import sqlite3
@@ -24,8 +25,9 @@ def row(**kw):
 
 class Formatting(unittest.TestCase):
     def test_fmt_age(self):
-        self.assertEqual(overseer.fmt_age(0), "0m00s")
-        self.assertEqual(overseer.fmt_age(65), "1m05s")
+        self.assertEqual(overseer.fmt_age(0), "<1m")
+        self.assertEqual(overseer.fmt_age(65), "1m")
+        self.assertEqual(overseer.fmt_age(3599), "59m")
         self.assertEqual(overseer.fmt_age(3600), "1h00m")
         self.assertEqual(overseer.fmt_age(7500), "2h05m")
 
@@ -79,7 +81,7 @@ class Limits(unittest.TestCase):
 
     def test_stale(self):
         self.write(self.now - 1380, self.now + 3600, self.now + 7 * 86400 / 2)
-        self.assertTrue(overseer.fmt_limits(self.now).endswith("(as of 23m00s ago)"))
+        self.assertTrue(overseer.fmt_limits(self.now).endswith("(as of 23m ago)"))
 
     def test_window_over(self):
         self.write(self.now - 30, self.now - 1, self.now + 7 * 86400 / 2)
@@ -947,9 +949,9 @@ class WindowMemory(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.old = overseer.WINDOW_MEMORY
-        self.addCleanup(setattr, overseer, "WINDOW_MEMORY", self.old)
-        overseer.WINDOW_MEMORY = os.path.join(self.tmp.name, "windows.json")
+        self.old = overseer.STATE
+        self.addCleanup(setattr, overseer, "STATE", self.old)
+        overseer.STATE = os.path.join(self.tmp.name, "state.json")
         self.key = ("hermes", 4242, 1_000_000.0)
 
     def alive(self, pid):
@@ -984,15 +986,61 @@ class WindowMemory(unittest.TestCase):
             self.assertEqual(overseer.load_windows(), {self.key: (2, 4)})
 
     def test_an_unreadable_memory_does_not_stop_the_board(self):
-        with open(overseer.WINDOW_MEMORY, "w") as f:
-            f.write('{"not": "a list of entries"}')
+        overseer.save_state("windows", {"not": "a list of entries"})
         self.assertEqual(overseer.load_windows(), {})
-        with open(overseer.WINDOW_MEMORY, "w") as f:
+        with open(overseer.STATE, "w") as f:
             f.write("[[" + "1, 2]")  # a truncated write must not raise either
         self.assertEqual(overseer.load_windows(), {})
 
     def test_a_missing_file_is_an_empty_memory(self):
         self.assertEqual(overseer.load_windows(), {})
+
+
+class State(unittest.TestCase):
+    """One state.json next to the config holds every choice made by clicking."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"OVERSEER_CONFIG": os.path.join(self.tmp.name, "x.toml")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(setattr, overseer, "STATE", overseer.STATE)
+        overseer.STATE = os.path.join(self.tmp.name, "state.json")
+
+    def test_a_saved_key_is_read_back_and_others_are_kept(self):
+        overseer.save_state("theme", "crt")
+        self.assertEqual(overseer.load_state()["theme"], "crt")
+        overseer.save_state("hidden", [["claude", 1, 2.0]])
+        self.assertEqual(overseer.load_state(), {"theme": "crt", "hidden": [["claude", 1, 2.0]]})
+
+    def test_a_broken_file_is_empty(self):
+        with open(overseer.STATE, "w") as f:
+            f.write("{broken")
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertEqual(overseer.load_state(), {})
+
+    def test_old_cache_files_move_into_state(self):
+        cache = os.path.join(self.tmp.name, "cache")
+        os.makedirs(os.path.join(cache, "art"))
+        with open(os.path.join(cache, "theme"), "w") as f:
+            f.write("crt\n")
+        with open(os.path.join(cache, "hidden.json"), "w") as f:
+            json.dump([["claude", 1, 2.0]], f)
+        with open(os.path.join(cache, "windows.json"), "w") as f:
+            json.dump([[["hermes", 3, 4.0], 1, 2]], f)
+        overseer.migrate_state(cache, overseer.STATE)
+        self.assertEqual(overseer.load_state(), {"theme": "crt", "hidden": [["claude", 1, 2.0]],
+                                                 "windows": [[["hermes", 3, 4.0], 1, 2]]})
+        self.assertEqual(os.listdir(cache), ["art"])
+
+    def test_no_migration_when_the_config_is_overridden(self):
+        with mock.patch.object(overseer, "migrate_state") as migrate, \
+                mock.patch.object(overseer, "ensure_config"), \
+                mock.patch.object(overseer, "run_gui"), \
+                mock.patch.object(sys, "argv", ["overseer.py"]):
+            overseer.main()
+        migrate.assert_not_called()
 
 
 if __name__ == "__main__":
@@ -1007,6 +1055,12 @@ class Config(unittest.TestCase):
         self.assertNotIn("bogus", c["fields"])
         self.assertEqual(c["hide"]["after"], 7200)  # minutes -> s
         self.assertTrue(overseer.DEFAULT_CONFIG["fields"]["model"])  # defaults untouched
+
+    def test_minimal_section_keeps_other_defaults(self):
+        m = overseer.merge_config({"minimal": {"model": True}})["minimal"]
+        self.assertEqual(m, {"timer": True, "logo": True, "name": True, "provider": False, "model": True,
+                             "sign": True})
+        self.assertIn("[minimal]", overseer.CONFIG_TEMPLATE)
 
     def test_bad_steps_fall_back(self):
         c = overseer.merge_config({"colors": {"steps": "red"}})
@@ -1046,3 +1100,80 @@ class Config(unittest.TestCase):
                 f.write("[hide]\nafter = 1\n[colors]\nsteps = [[0, \"#000\"], [5, \"#fff\"]]\n")
             self.assertEqual(overseer.config()["hide"]["after"], 60)
             self.assertEqual(overseer.config()["colors"]["steps"][1][0], 300)
+
+
+class Provider(unittest.TestCase):
+    """The provider that bills each row: from Hermes and OpenCode databases, and empty for Claude Code."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = time.time()
+
+    def test_hermes_row_has_the_billing_provider(self):
+        db = os.path.join(self.tmp.name, "state.db")
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE sessions (id TEXT, source TEXT, started_at REAL, cwd TEXT, title TEXT, "
+                    "model TEXT, model_config TEXT, billing_provider TEXT)")
+        con.execute("CREATE TABLE messages (session_id TEXT, timestamp REAL, role TEXT, tool_calls TEXT)")
+        con.execute("INSERT INTO sessions VALUES ('s1', 'cli', ?, '/w', 'chat', 'deepseek-v4', NULL, 'openrouter')",
+                    (self.t,))
+        con.execute("INSERT INTO messages VALUES ('s1', ?, 'user', NULL)", (self.t + 5,))
+        con.commit()
+        con.close()
+        with mock.patch.object(overseer, "hermes_pids", return_value=[42]), \
+                mock.patch.object(overseer, "hermes_db", return_value=db), \
+                mock.patch.object(overseer, "proc_start_epoch", return_value=self.t), \
+                mock.patch.object(overseer, "hermes_assign", return_value={42: "s1"}):
+            rows = overseer.hermes_rows()
+        self.assertEqual([(r.kind, r.model, r.provider) for r in rows], [("hermes", "deepseek-v4", "openrouter")])
+
+    def test_opencode_row_has_the_provider_of_the_last_reply(self):
+        odir = os.path.join(self.tmp.name, "opencode")
+        os.makedirs(odir)
+        con = sqlite3.connect(os.path.join(odir, "opencode.db"))
+        con.execute("CREATE TABLE session_v2 (id TEXT, title TEXT, model TEXT, time_created INTEGER, directory TEXT, "
+                    "parent_id TEXT, time_archived INTEGER)")
+        con.execute("CREATE TABLE session_message (session_id TEXT, seq INTEGER, type TEXT, data TEXT, "
+                    "time_created INTEGER)")
+        ms = int(self.t * 1000)
+        con.execute("INSERT INTO session_v2 VALUES ('s1', 'chat', ?, ?, '/w', NULL, NULL)",
+                    ('{"id":"deepseek-flash","providerID":"deepseek"}', ms))
+        con.execute("INSERT INTO session_message VALUES ('s1', 1, 'user', '{}', ?)", (ms + 1000,))
+        con.execute("INSERT INTO session_message VALUES ('s1', 2, 'assistant', ?, ?)",
+                    (json.dumps({"model": {"id": "deepseek-flash", "providerID": "openrouter"}, "content": []}),
+                     ms + 2000))
+        con.commit()
+        con.close()
+        with mock.patch.object(overseer, "OPENCODE_DIR", odir), \
+                mock.patch.object(overseer, "opencode_tuis", return_value=[(42, None)]), \
+                mock.patch.object(overseer, "proc_start_epoch", return_value=self.t), \
+                mock.patch.object(overseer.os, "readlink", return_value="/w"):
+            rows = overseer.opencode_rows()
+        self.assertEqual([(r.kind, r.model, r.provider) for r in rows],
+                         [("opencode", "deepseek-flash", "openrouter")])
+
+    def test_short_provider_in_the_pill(self):
+        def row(p, m="opus-5-5"):
+            return overseer.Row("hermes", "n", "/", 1, False, 0, model=m, provider=p)
+        self.assertEqual([overseer.fmt_provider(row(p)) for p in
+                          ("anthropic", "openai", "openrouter", "deepseek", "google", "mistralai", "")],
+                         ["anth", "oai", "or", "deep", "goog", "mist", ""])
+        self.assertEqual(overseer.fmt_model(row("anthropic")), "anth opus-5-5")
+        self.assertEqual(overseer.fmt_model(row("")), "opus-5-5")
+        self.assertEqual(overseer.fmt_model(row("openrouter", "")), "")
+        off = dict(overseer.DEFAULT_CONFIG["fields"], provider=False)
+        self.assertEqual(overseer.fmt_model(row("anthropic"), off), "opus-5-5")
+
+    def test_claude_row_is_anthropic(self):
+        cdir = os.path.join(self.tmp.name, "claude")
+        os.makedirs(f"{cdir}/sessions")
+        p = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        with open(f"{cdir}/sessions/{p.pid}.json", "w") as f:
+            json.dump({"pid": p.pid, "procStart": str(overseer.proc_stat(p.pid)[2]), "sessionId": "abcd1234",
+                       "cwd": "/proj", "startedAt": self.t * 1000, "kind": "interactive", "status": "idle"}, f)
+        with mock.patch.object(overseer, "CLAUDE_DIR", cdir):
+            rows = overseer.claude_rows()
+        self.assertEqual([r.provider for r in rows], ["anthropic"])

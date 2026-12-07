@@ -9,7 +9,7 @@ A yellow ⚠ (error in the last 30 min) or purple ? (waiting for you) opens a de
 Click a row to focus its terminal (tmux, kitty, Konsole, herdr) or app window.
 On Wayland the board re-execs itself on XWayland to stay on top, and a click raises the window through
 gnome-extension/ (or kdotool, swaymsg, hyprctl). A terminal that owns several windows keeps the one a
-click named, in ~/.cache/overseer/windows.json.
+click named, in state.json next to the config (with the theme and hidden sessions).
 
   ./overseer.py          GUI
   ./overseer.py --list   print once to stdout (no GUI)
@@ -39,12 +39,11 @@ from xml.sax.saxutils import escape
 
 from themes import (
     CSS,
+    MINIMAL_CSS,
     THEMES,
     age_css,
     heat,
     heat_percents,
-    load_theme,
-    save_theme,
     write_art,
 )
 
@@ -126,8 +125,9 @@ def collecting():
 class Row:
     def __init__(self, kind, name, cwd, pid, busy, since, note="", model="",
                  ctx=None, window=None, started=None, waiting="", turns=None, error=None, focus_pid=None,
-                 url=None):
+                 url=None, provider=""):
         self.kind, self.name, self.cwd, self.pid = kind, name, cwd, pid
+        self.provider = provider  # who bills the model: openrouter, anthropic... ("" = not known)
         self.busy, self.since, self.note = busy, since, note
         self.ctx, self.window, self.started = ctx, window, started  # context tokens, max, epoch
         self.bg_short = None  # background Claude session: first 8 chars of its id
@@ -325,7 +325,8 @@ def claude_rows():
         row = Row(kind, name, cwd, pid, busy, since, d.get("status", "") if busy else "",
                   model or tmodel, ctx=ctx, started=started, turns=turns, error=err,
                   # permission prompt, question, open dialog...
-                  waiting=d.get("waitingFor") or "input" if d.get("status") == "waiting" else "", url=url)
+                  waiting=d.get("waitingFor") or "input" if d.get("status") == "waiting" else "", url=url,
+                  provider="anthropic")  # Claude Code always runs on Anthropic
         # the job id names the job (parkedJobId points to it); it differs from the session id once forked
         row.bg_short = (d.get("jobId") or d.get("sessionId", "")[:8]) if mode == "bg" else None
         rows.append(row)
@@ -456,6 +457,14 @@ def hermes_db(pid):
 
 def hermes_turns(con, sid):
     return con.execute("SELECT COUNT(*) FROM messages WHERE session_id = ? AND role = 'user'", (sid,)).fetchone()[0] or None
+
+
+def hermes_provider(con, sid):
+    """Provider that bills the session (sessions.billing_provider), "" if unknown or the column is missing."""
+    try:
+        return con.execute("SELECT billing_provider FROM sessions WHERE id = ?", (sid,)).fetchone()[0] or ""
+    except (sqlite3.Error, TypeError):  # TypeError: no such session
+        return ""
 
 
 def hermes_reason(db, sid):
@@ -599,7 +608,8 @@ def hermes_desktop_rows():
                     rows.append(Row("hermes-desktop", f"{prof} · {title or 'new chat'}", cwd or "",
                                     app, bool(m) and msg_busy(m[1], m[2]), since, model=model or "",
                                     ctx=hermes_ctx(mc), started=t0, turns=hermes_turns(con, sid),
-                                    error=hermes_error(db, sid), url=f"hermes://open/{sid}"))
+                                    error=hermes_error(db, sid), url=f"hermes://open/{sid}",
+                                    provider=hermes_provider(con, sid)))
             con.close()
         except sqlite3.Error:
             pass
@@ -688,7 +698,7 @@ def hermes_rows():
             profile = m.group(1)
         for pid, started, cwd in plist:
             since, busy, title, model, ctx, t0, turns, err = started, False, "", "", None, started, None, None
-            gate = ""
+            gate, provider = "", ""
             if mine.get(pid):
                 try:
                     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)
@@ -698,6 +708,7 @@ def hermes_rows():
                         "ORDER BY m.timestamp DESC LIMIT 1", (mine[pid],)).fetchone()
                     if r:
                         turns, err = hermes_turns(con, r[7]), hermes_error(db, r[7])
+                        provider = hermes_provider(con, r[7])
                     con.close()
                     if r:
                         since, title, model, ctx, t0 = r[0], r[3] or "", r[4] or "", hermes_ctx(r[5]), r[6]
@@ -709,7 +720,7 @@ def hermes_rows():
                     pass
             rows.append(Row("hermes", f"{profile}" + (f" · {title}" if title else ""),
                             cwd, pid, busy, since, model=model, ctx=ctx, started=t0, turns=turns, error=err,
-                            waiting=gate))
+                            waiting=gate, provider=provider))
     return rows
 
 
@@ -788,7 +799,7 @@ def opencode_rows():
         except sqlite3.Error:
             pass
         since, busy, title, model, ctx, t0, turns, err = started, False, "new session", "", None, started, None, None
-        gate = ""
+        gate, provider = "", ""
         if sess:
             since, busy, title = sess[5] / 1000, sess[4] != "idle", sess[1] or "new session"
             t0 = sess[3] / 1000
@@ -801,6 +812,8 @@ def opencode_rows():
                 msg = json.loads(last[0]) if last else {}
                 if busy and opencode_stalled(con, sess[0], msg):
                     gate, busy = "approval?", False
+                # the provider sits under "model" in the message data (not at the top level)
+                provider = (msg.get("model") or {}).get("providerID", "") if isinstance(msg.get("model"), dict) else ""
                 e = msg.get("error")
                 if isinstance(e, dict) and e.get("type") != "aborted":  # aborted = the user hit escape
                     err = (last[1] / 1000, f"{e.get('type', 'error')}: {str(e.get('message', ''))[:90]}")
@@ -815,7 +828,7 @@ def opencode_rows():
             except (ValueError, TypeError, AttributeError, sqlite3.Error):
                 pass
         rows.append(Row("opencode", title, cwd, pid, busy, since, model=model, ctx=ctx, started=t0, turns=turns,
-                        error=err, waiting=gate))
+                        error=err, waiting=gate, provider=provider))
     con.close()
     return rows
 
@@ -824,13 +837,13 @@ def opencode_rows():
 
 
 def codex_threads(where, args=()):
-    """(id, rollout_path, cwd, title, model, updated_epoch, created_epoch) of threads in state_*.sqlite matching
-    the SQL `where` (no archived ones, no guardian/subagent threads)."""
+    """(id, rollout_path, cwd, title, model, updated_epoch, created_epoch, model_provider) of threads in
+    state_*.sqlite matching the SQL `where` (no archived ones, no guardian/subagent threads)."""
     dbs = sorted(glob.glob(f"{CODEX}/state_*.sqlite"))
     try:
         con = sqlite3.connect(f"file:{dbs[-1]}?mode=ro", uri=True, timeout=1)
         rows = con.execute("SELECT id, rollout_path, cwd, COALESCE(NULLIF(name, ''), title), model, "
-                           "updated_at_ms / 1000.0, created_at_ms / 1000.0 FROM threads WHERE archived = 0 "
+                           "updated_at_ms / 1000.0, created_at_ms / 1000.0, model_provider FROM threads WHERE archived = 0 "
                            f"AND source NOT LIKE '{{%' AND {where}", args).fetchall()
         con.close()
         return rows
@@ -874,7 +887,7 @@ def codex_rollout(path):
 
 
 def codex_row(kind, pid, thread, cwd=""):
-    tid, path, tcwd, title, model, _, created = thread
+    tid, path, tcwd, title, model, _, created, provider = thread
     ro = codex_rollout(path)
     if not ro:
         return None
@@ -882,7 +895,7 @@ def codex_row(kind, pid, thread, cwd=""):
     return Row(kind, (title[:70] + ("…" if len(title) > 70 else "")) or "new chat", tcwd or cwd, pid,
                ro[1], ro[0], model=ro[2] or model or "", ctx=ro[3], window=ro[4], started=created,
                turns=count_lines(path, b'"type":"task_started"'),
-               url=f"codex://threads/{tid}" if kind == "codex-desktop" else None)
+               url=f"codex://threads/{tid}" if kind == "codex-desktop" else None, provider=provider or "")
 
 
 def codex_desktop_rows():
@@ -941,15 +954,89 @@ def all_rows():
 
 # ---------------------------------------------------------------- config
 CONFIG = os.path.expanduser(os.environ.get("OVERSEER_CONFIG") or "~/.config/overseer/config.toml")
-FIELDS = ("model", "uptime", "busy", "folder", "branch", "memory", "turns", "context", "percent", "chart")
+FIELDS = ("provider", "model", "uptime", "busy", "folder", "branch", "memory", "turns", "context", "percent", "chart")
+STATE = os.path.join(os.path.dirname(CONFIG), "state.json")
+OLD_CACHE = f"{HOME}/.cache/overseer"
+
+
+# No setting lives in both files. config.toml = what the user types (colours, fields, rules).
+# state.json = what the user picks by clicking (theme, timer mode, minimal on/off, hidden sessions,
+# window memory). Saving config.toml (live reload) never touches state.json, and the other way round.
+def load_state():
+    """Everything Overseer remembers, as a dict; missing or broken file: {}."""
+    try:
+        with open(STATE) as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        print(f"overseer: ignoring broken {STATE}: {e}", file=sys.stderr)
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+# Same rule as load_state: state.json only holds what the user picks by clicking, never config.toml keys.
+def save_state(key, value):
+    """Set one key. Re-reads the file first: two boards can run at once and each keeps the other's keys."""
+    state = load_state()
+    state[key] = value
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE + ".tmp", "w") as f:
+        json.dump(state, f)
+    os.replace(STATE + ".tmp", STATE)
+
+
+def migrate_state(cache_dir, state_path):
+    """One time: move the old theme / hidden.json / windows.json of cache_dir into state_path, then delete them."""
+    try:
+        with open(state_path) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    if any(k in state for k in ("theme", "hidden", "windows")):
+        return
+    old = {"theme": os.path.join(cache_dir, "theme"), "hidden": os.path.join(cache_dir, "hidden.json"),
+           "windows": os.path.join(cache_dir, "windows.json")}
+    found = [k for k, path in old.items() if os.path.exists(path)]
+    if not found:
+        return
+    for k in found:
+        try:
+            with open(old[k]) as f:
+                state[k] = f.read().strip() if k == "theme" else json.load(f)
+        except (OSError, ValueError):
+            pass  # unreadable: dropped, like the loaders would
+    os.makedirs(os.path.dirname(state_path), exist_ok=True)
+    with open(state_path + ".tmp", "w") as f:
+        json.dump(state, f)
+    os.replace(state_path + ".tmp", state_path)
+    for k in found:
+        os.remove(old[k])
+
+
+def load_theme():
+    name = load_state().get("theme")
+    return name if name in THEMES else "dark"
+
+
+def save_theme(name):
+    save_state("theme", name)
+
+
 DEFAULT_CONFIG = {
     # in the file: minutes; here, after merge_config: seconds. 2nd step = orange, 3rd = red (level names)
     "colors": {"steps": [[0, "#22c55e"], [300, "#f5c518"], [3600, "#ef4444"], [14400, "#3a1a10"]],
                "busy": "#3b82f6", "waiting": "#a855f7"},
     "fields": {**dict.fromkeys(FIELDS, True), "align": "right"},
     "hide": {"after": 0},  # hide idle sessions (not waiting) after N s; 0 = never
+    # what one line shows in minimal mode (on/off is a click, kept in state.json)
+    "minimal": {"timer": True, "logo": True, "name": True, "provider": False, "model": False, "sign": True},
 }
 CONFIG_TEMPLATE = """# Overseer config. Reloaded live: save and the board updates.
+# No setting lives in both files: this file = what you type (colours, fields, rules);
+# state.json next to it = what you pick by clicking (theme, hidden sessions, windows...), written by Overseer.
 
 [colors]
 # [idle minutes, colour]; between two steps the colour fades.
@@ -959,6 +1046,7 @@ busy = "#3b82f6"     # working
 waiting = "#a855f7"  # waits for your approval / answer
 
 [fields]  # what each row shows; columns stay aligned when you turn some off
+provider = true  # who bills the model, in its pill: "anth opus-5-5" (or, oai, deep...)
 model = true
 uptime = true
 busy = true      # busy share over 30 min
@@ -973,7 +1061,16 @@ align = "right"  # small fields: "right" or "left" (next to the name / folder)
 
 [hide]
 after = 0  # hide idle sessions after N minutes (0 = never)
+
+[minimal]  # what one line shows in minimal mode (toggle: ▭ button or right-click > Minimal)
+timer = true
+logo = true
+name = true      # session name
+provider = false
+model = false
+sign = true      # ⚠ error / ? waits for you
 """
+FULL_W, MINI_W = 540, 300  # default window width: full rows / minimal mode
 _CFG = {"mtime": None, "cfg": DEFAULT_CONFIG}
 
 
@@ -1070,7 +1167,9 @@ def fmt_age(sec):
     sec = int(sec)
     if sec >= 3600:
         return f"{sec // 3600}h{sec % 3600 // 60:02d}m"
-    return f"{sec // 60}m{sec % 60:02d}s"
+    if sec >= 60:
+        return f"{sec // 60}m"
+    return "<1m"
 
 
 def fmt_tok(n):
@@ -1169,6 +1268,21 @@ def fmt_meta(row, fields=None):
     return " · ".join(p for p in (fmt_mem(row.pid) if f["memory"] else "",
                                   f"{row.turns} turns" if row.turns and f["turns"] else "",
                                   fmt_ctx(row, f["percent"]) if f["context"] else "") if p)
+
+
+PROVIDER_SHORT = {"anthropic": "anth", "openai": "oai", "openrouter": "or", "deepseek": "deep", "google": "goog"}
+
+
+def fmt_provider(row):
+    """Short provider: 'anth', 'or'... from PROVIDER_SHORT, else its first 4 letters ('' if unknown)."""
+    p = (row.provider or "").lower()
+    return PROVIDER_SHORT.get(p, p[:4])
+
+
+def fmt_model(row, fields=None):
+    """'anth opus-5-5': the short provider then the model, as the pill shows it."""
+    f = fields or DEFAULT_CONFIG["fields"]
+    return " ".join(p for p in (fmt_provider(row) if f["provider"] and row.model else "", row.model or "") if p)
 
 
 def fmt_where(row, fields=None):
@@ -1980,11 +2094,16 @@ def run_gui(args):
     theme_css = Gtk.CssProvider()  # the chosen theme, on top of the base CSS
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), theme_css,
                                              Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+    mini_css = Gtk.CssProvider()  # minimal mode's tighter cards, over any theme
+    mini_css.load_from_data(MINIMAL_CSS)
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), mini_css,
+                                             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
     write_art()
     cur_theme = [args.theme or load_theme()]
     theme_css.load_from_data(THEMES[cur_theme[0]].encode())
     win = Gtk.Window(title="Overseer")
-    win.set_default_size(540, 120)
+    minimal = [bool(load_state().get("minimal"))]  # one line per session; toggled by ▭ / right-click
+    win.set_default_size(MINI_W if minimal[0] else FULL_W, 120)
     win.set_keep_above(True)
     win.connect("destroy", Gtk.main_quit)
     # Own compact title bar instead of the window manager's one.
@@ -2034,17 +2153,18 @@ def run_gui(args):
             widget.get_style_context().add_class(n)
         return widget
 
-    def logo(kind):
+    def logo(kind, px=22):
+        """The product icon, px wide; 22 has the '>_' terminal badge, the small minimal one does not."""
         product = kind.split("-")[0]
-        if theme.lookup_icon(icons[product], 22, 0):  # has_icon() misses /usr/share/pixmaps
+        if theme.lookup_icon(icons[product], px, 0):  # has_icon() misses /usr/share/pixmaps
             icon = Gtk.Image.new_from_icon_name(icons[product], Gtk.IconSize.DND)
-            icon.set_pixel_size(22)
+            icon.set_pixel_size(px)
         else:
             icon = Gtk.Label(label=product[0].upper())
         box = Gtk.Overlay()
         box.add(icon)
-        box.set_size_request(28, 26)
-        if not kind.endswith("-desktop"):
+        box.set_size_request(px + 6, px + 4)
+        if px >= 22 and not kind.endswith("-desktop"):
             badge = css_class(Gtk.Label(label=">_"), "badge")
             badge.set_halign(Gtk.Align.END)
             badge.set_valign(Gtk.Align.END)
@@ -2107,6 +2227,39 @@ def run_gui(args):
             threading.Thread(target=worker, daemon=True).start()
         return True
 
+    def mini_line(card, age, r, m):
+        """Minimal mode: timer, logo, name at the start; model pill then sign at the end. Without the name,
+        the last start item takes the free width so the line still fills the window."""
+        card.get_style_context().add_class("minimal")
+        start = []
+        if m["timer"]:
+            start.append(age)
+        if m["logo"]:
+            start.append(logo(r.kind, 16))
+        if m["name"]:
+            name = css_class(Gtk.Label(label=r.name, xalign=0), "name")
+            name.set_ellipsize(3)
+            start.append(name)
+        for i, w in enumerate(start):
+            grow = i == len(start) - 1
+            if grow and not m["name"]:
+                w.set_halign(Gtk.Align.START)  # takes the width, stays its own size on the left
+            card.pack_start(w, grow, grow, 0)
+        if m["sign"] and (recent_error(r) or r.waiting):  # no detail line here: the tooltip says it
+            sign = css_class(Gtk.Label(label="⚠" if recent_error(r) else "?"), "plus",
+                             "err" if recent_error(r) else "ask")
+            card.pack_end(sign, False, False, 0)
+        if m["model"] and r.model:
+            pill = css_class(Gtk.Label(label=fmt_model(r, {"provider": m["provider"]})), "model")
+            pill.set_valign(Gtk.Align.CENTER)
+            card.pack_end(pill, False, False, 0)
+
+    def set_minimal(on):
+        minimal[0] = on
+        save_state("minimal", on)
+        refresh()
+        win.resize(MINI_W if on else FULL_W, 1)  # 1: as short as the rows allow
+
     def refresh():
         """Draw the last collection (GTK thread)."""
         for child in listbox.get_children():
@@ -2145,65 +2298,70 @@ def run_gui(args):
                 prov.load_from_data(age_css(cur_theme[0], colour).encode())
                 for w in (card, age):
                     w.get_style_context().add_provider(prov, Gtk.STYLE_PROVIDER_PRIORITY_USER)
-            top = Gtk.Box(spacing=6)
-            name = css_class(Gtk.Label(label=r.name, xalign=0), "name")
-            name.set_ellipsize(3)
-            if left:
-                name.set_width_chars(28)
-                name.set_max_width_chars(28)
-            top.pack_start(name, not left, not left, 0)
-            th = cur_theme[0]
-            up_sec = time.time() - r.started if r.started else 0
-            cells = []  # (widget, width) from the name outwards: busy, up, model
-            if f["busy"]:
-                cells.append((Gtk.Label(), 9, heat_percents(r.share, th) if r.share else ""))
-            if f["uptime"]:
-                cells.append((Gtk.Label(), 9, heat("up " + fmt_age(up_sec), up_sec / RED_UP, th) if r.started else ""))
-            if f["model"]:
-                cells.append((Gtk.Label(), 18, escape(r.model or "")))
-            for w, chars, markup in (cells if left else reversed(cells)):
-                css_class(w, "model" if chars == 18 else "cwd").set_markup(markup)
-                column(top, w, chars, not left)
-            if recent_error(r) or r.waiting:  # sign: ⚠ error, ? waits for you; click to show / hide
-                warn = css_class(Gtk.Button(label="⚠" if recent_error(r) else "?"), "plus",
-                                 "err" if recent_error(r) else "ask")
-                warn.set_relief(Gtk.ReliefStyle.NONE)
-                wkey = tuple(row_key(r))
-                warn.connect("clicked", lambda _b, k=wkey: toggle(k))
-                (top.pack_start if left else top.pack_end)(warn, False, False, 0)
-            bottom = Gtk.Box(spacing=6)
-            where = css_class(Gtk.Label(label=r.where, xalign=0), "cwd")
-            where.set_ellipsize(1)
-            if left:
-                where.set_width_chars(28)
-                where.set_max_width_chars(28)
-            bottom.pack_start(where, not left, not left, 0)
-            if f["chart"]:
-                bottom.pack_end(spark_area(r.spark), False, False, 0)  # rightmost: all charts line up
-            shades = {fmt_ctx(r, f["percent"]): (r.ctx or 0) / RED_CTX, f"{r.turns} turns": (r.turns or 0) / RED_TURNS}
-            cells = [(p, w) for p, w, on in zip(r.parts, part_w, (f["memory"], f["turns"], f["context"])) if on]
-            for p, chars in (cells if left else reversed(cells)):
-                label = css_class(Gtk.Label(), "cwd")
-                label.set_markup(heat(p, shades[p], th) if p in shades and p else escape(p))
-                column(bottom, label, chars, not left)
-            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-            text.pack_start(top, False, False, 0)
-            text.pack_start(bottom, False, False, 0)
-            key = tuple(row_key(r))
-            if (recent_error(r) or r.waiting) and key in expanded:
-                detail = css_class(Gtk.Label(label=fmt_detail(r), xalign=0), "cwd")
-                detail.set_ellipsize(3)
-                text.pack_start(detail, False, False, 0)
-            card.pack_start(age, False, False, 0)
-            card.pack_start(logo(r.kind), False, False, 0)
-            card.pack_start(text, True, True, 0)
+            if minimal[0]:  # one line: only the [minimal] items, no bottom box, [fields] ignored
+                mini_line(card, age, r, cfg["minimal"])
+            else:
+                top = Gtk.Box(spacing=6)
+                name = css_class(Gtk.Label(label=r.name, xalign=0), "name")
+                name.set_ellipsize(3)
+                if left:
+                    name.set_width_chars(28)
+                    name.set_max_width_chars(28)
+                top.pack_start(name, not left, not left, 0)
+                th = cur_theme[0]
+                up_sec = time.time() - r.started if r.started else 0
+                cells = []  # (widget, width) from the name outwards: busy, up, model
+                if f["busy"]:
+                    cells.append((Gtk.Label(), 9, heat_percents(r.share, th) if r.share else ""))
+                if f["uptime"]:
+                    cells.append((Gtk.Label(), 9, heat("up " + fmt_age(up_sec), up_sec / RED_UP, th) if r.started else ""))
+                if f["model"]:  # the pill: short provider then model, "anth opus-5-5"
+                    cells.append((Gtk.Label(), 18, escape(fmt_model(r, f))))
+                for w, chars, markup in (cells if left else reversed(cells)):
+                    css_class(w, "model" if chars == 18 else "cwd").set_markup(markup)
+                    column(top, w, chars, not left)
+                if recent_error(r) or r.waiting:  # sign: ⚠ error, ? waits for you; click to show / hide
+                    warn = css_class(Gtk.Button(label="⚠" if recent_error(r) else "?"), "plus",
+                                     "err" if recent_error(r) else "ask")
+                    warn.set_relief(Gtk.ReliefStyle.NONE)
+                    wkey = tuple(row_key(r))
+                    warn.connect("clicked", lambda _b, k=wkey: toggle(k))
+                    (top.pack_start if left else top.pack_end)(warn, False, False, 0)
+                bottom = Gtk.Box(spacing=6)
+                where = css_class(Gtk.Label(label=r.where, xalign=0), "cwd")
+                where.set_ellipsize(1)
+                if left:
+                    where.set_width_chars(28)
+                    where.set_max_width_chars(28)
+                bottom.pack_start(where, not left, not left, 0)
+                if f["chart"]:
+                    bottom.pack_end(spark_area(r.spark), False, False, 0)  # rightmost: all charts line up
+                shades = {fmt_ctx(r, f["percent"]): (r.ctx or 0) / RED_CTX, f"{r.turns} turns": (r.turns or 0) / RED_TURNS}
+                cells = [(p, w) for p, w, on in zip(r.parts, part_w, (f["memory"], f["turns"], f["context"])) if on]
+                for p, chars in (cells if left else reversed(cells)):
+                    label = css_class(Gtk.Label(), "cwd")
+                    label.set_markup(heat(p, shades[p], th) if p in shades and p else escape(p))
+                    column(bottom, label, chars, not left)
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                text.pack_start(top, False, False, 0)
+                text.pack_start(bottom, False, False, 0)
+                key = tuple(row_key(r))
+                if (recent_error(r) or r.waiting) and key in expanded:
+                    detail = css_class(Gtk.Label(label=fmt_detail(r), xalign=0), "cwd")
+                    detail.set_ellipsize(3)
+                    text.pack_start(detail, False, False, 0)
+                card.pack_start(age, False, False, 0)
+                card.pack_start(logo(r.kind), False, False, 0)
+                card.pack_start(text, True, True, 0)
             row = Gtk.ListBoxRow()
             ebox = Gtk.EventBox()  # gets the right-click before the list box's own click gesture
             ebox.add(card)
             ebox.connect("button-press-event", on_button, r)
             row.add(ebox)
-            row.set_tooltip_text(f"{r.kind} · pid {r.pid}" + (f" · waits for: {r.waiting}" if r.waiting else "")
-                                 + " — click to focus")
+            tip = f"{r.kind} · pid {r.pid}" + (f" · waits for: {r.waiting}" if r.waiting else "")
+            if minimal[0]:  # the line hides most of it: the tooltip keeps the full info
+                tip += "".join(f"\n{p}" for p in (r.name, r.where, fmt_model(r), fmt_meta(r)) if p)
+            row.set_tooltip_text(tip + " — click to focus")
             listbox.add(row)
             pids[row] = r
         forget_gone_clicks(clicked, {tuple(row_key(r)) for r in rows})
@@ -2331,6 +2489,10 @@ def run_gui(args):
     theme_btn.set_tooltip_text("Theme")
     theme_btn.connect("clicked", on_theme_button)
     header.pack_start(theme_btn)
+    mini_btn = Gtk.Button(label="▭")
+    mini_btn.set_tooltip_text("Minimal")
+    mini_btn.connect("clicked", lambda _b: set_minimal(not minimal[0]))
+    header.pack_start(mini_btn)
     title = Gtk.Label(label="Overseer")
     title.get_style_context().add_class("title")
     header.pack_start(title)
@@ -2364,6 +2526,10 @@ def run_gui(args):
             item = Gtk.MenuItem(label="Hide idle sessions again")
             item.connect("activate", lambda _i: (show_idle.__setitem__(0, False), tick()))
             menu.append(item)
+        item = Gtk.CheckMenuItem(label="Minimal")
+        item.set_active(minimal[0])
+        item.connect("toggled", lambda i: set_minimal(i.get_active()))
+        menu.append(item)
         parent = Gtk.MenuItem(label="Theme")
         parent.set_submenu(theme_menu())
         menu.append(parent)
@@ -2395,29 +2561,20 @@ def run_gui(args):
     Gtk.main()
 
 
-HIDDEN = f"{HOME}/.cache/overseer/hidden.json"
-WINDOW_MEMORY = f"{HOME}/.cache/overseer/windows.json"
-
-
 def row_key(r):
     """Identity of a session across refreshes (desktop apps: one pid, many sessions)."""
     return [r.kind, r.pid, round(r.started or 0, 3)]
 
 
 def load_hidden():
-    try:
-        with open(HIDDEN) as f:
-            keys = json.load(f)
-    except (OSError, ValueError):
+    keys = load_state().get("hidden")
+    if not isinstance(keys, list):
         return []
     return [k for k in keys if proc_stat(k[1])]  # process gone: its sessions show again
 
 
 def save_hidden(keys):
-    os.makedirs(os.path.dirname(HIDDEN), exist_ok=True)
-    with open(HIDDEN + ".tmp", "w") as f:
-        json.dump(keys, f)
-    os.replace(HIDDEN + ".tmp", HIDDEN)
+    save_state("hidden", keys)
 
 
 def load_windows():
@@ -2427,11 +2584,7 @@ def load_windows():
     holds a session: the window the user named is remembered here, across restarts of the board. An
     entry whose process ended is dropped, and so is anything unreadable — a bad file must not stop
     the board from starting."""
-    try:
-        with open(WINDOW_MEMORY) as f:
-            rows = json.load(f)
-    except (OSError, ValueError):
-        return {}
+    rows = load_state().get("windows")
     learned = {}
     for entry in rows if isinstance(rows, list) else []:
         try:
@@ -2447,15 +2600,12 @@ def load_windows():
 def save_windows(learned):
     """Write what this board has learned; a load drops the entries whose process has ended.
 
-    The file is a cache, not a state: two boards can run at once (one started at login, one by hand),
-    each writes what it knows and the last one wins. It is deliberately not merged with what is on disk
+    The "windows" key is a cache: two boards can run at once (one started at login, one by hand),
+    each writes what it knows and the last one wins. It is deliberately not merged with the key on disk
     — merging would bring back the entries a board has just dropped because its terminal changed shape,
-    and a stale window number raises a stranger. The write goes through a temporary file and a rename,
+    and a stale window number raises a stranger. save_state writes through a temporary file and a rename,
     so a board reading at that moment sees one file or the other, never half of one."""
-    os.makedirs(os.path.dirname(WINDOW_MEMORY), exist_ok=True)
-    with open(WINDOW_MEMORY + ".tmp", "w") as f:
-        json.dump([[list(k), i, c] for k, (i, c) in learned.items()], f)
-    os.replace(WINDOW_MEMORY + ".tmp", WINDOW_MEMORY)
+    save_state("windows", [[list(k), i, c] for k, (i, c) in learned.items()])
 
 
 def remember_window(learned, key, index, count):
@@ -2514,6 +2664,8 @@ def main():
                     help="focus the session to handle next (waiting for you, else cache closest to expiry)")
     args = ap.parse_args()
     ensure_config()  # the file is there to be found and edited
+    if not os.environ.get("OVERSEER_CONFIG"):
+        migrate_state(OLD_CACHE, STATE)  # one time: the old ~/.cache/overseer files into state.json
     args.cli_warn, args.cli_limit = args.warn, args.limit
     cw, cl = thresholds()
     args.warn, args.limit = args.warn or cw, args.limit or cl
@@ -2526,7 +2678,7 @@ def main():
     elif args.list:
         for r in all_rows():
             print(f"{level(r, args.warn, args.limit):5} {'busy' if r.busy else fmt_age(r.age):>7} "
-                  f"{r.kind:14} pid={r.pid:<8} {r.model:24} {busy_share(r):9} {fmt_up(r):10} {fmt_meta(r):30} {sparkline(r) if r.ctx else '':{SPARK_CHARS}} {r.name}  "
+                  f"{r.kind:14} pid={r.pid:<8} {fmt_model(r):29} {busy_share(r):9} {fmt_up(r):10} {fmt_meta(r):30} {sparkline(r) if r.ctx else '':{SPARK_CHARS}} {r.name}  "
                   f"{r.cwd.replace(HOME, '~')}")
     else:
         run_gui(args)

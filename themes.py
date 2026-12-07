@@ -83,6 +83,13 @@ list row:hover .card { background: #20242c; }
 .busy { border-left-color: #3b82f6; } .busy .age { color: #93c5fd; background: rgba(59,130,246,0.16); }
 """
 
+# Minimal mode (CSS class "minimal" on the card): about half the card padding and row spacing. Loaded above every
+# theme so it wins in all of them; only the vertical sides, each theme keeps its own horizontal ones.
+MINIMAL_CSS = b"""
+.card.minimal { padding-top: 2px; padding-bottom: 2px; margin-top: 1px; margin-bottom: 1px; }
+.card.minimal .age { padding-top: 0; padding-bottom: 0; }
+"""
+
 
 
 # ---------------------------------------------------------------- themes
@@ -533,22 +540,3 @@ def age_css(theme, colour):
     elif fill:
         bg = f" background-color: {fill};"
     return f".card {{ border-left-color: {colour}; }} .age {{ color: {text};{bg} }}"
-
-
-THEME_FILE = f"{HOME}/.cache/overseer/theme"
-
-
-def load_theme():
-    try:
-        with open(THEME_FILE) as f:
-            name = f.read().strip()
-    except OSError:
-        return "dark"
-    return name if name in THEMES else "dark"
-
-
-def save_theme(name):
-    os.makedirs(os.path.dirname(THEME_FILE), exist_ok=True)
-    with open(THEME_FILE + ".tmp", "w") as f:
-        f.write(name)
-    os.replace(THEME_FILE + ".tmp", THEME_FILE)
