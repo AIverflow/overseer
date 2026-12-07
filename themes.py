@@ -529,8 +529,9 @@ def readable(colour, surface):
     return "#" + "".join(f"{round(c):02x}" for c in rgb)
 
 
-def age_css(theme, colour):
-    """CSS for one idle row: tab in the config colour, chip text readable on the theme's fixed chip fill."""
+def age_css(theme, colour, line=None):
+    """CSS for one idle row: tab in the config colour, chip text readable on the theme's fixed chip fill.
+    line = (colour, fill 0..1): a 2 px underline under the timer, fill of its width, ~60% opacity."""
     fill, surface = AGE_CHIP.get(theme, ("tint", "dark"))
     text = readable(colour, surface)
     bg = ""
@@ -539,4 +540,9 @@ def age_css(theme, colour):
         bg = f" background: rgba({r},{g},{b},0.18);"
     elif fill:
         bg = f" background-color: {fill};"
+    if line:
+        r, g, b = (int(line[0][i:i + 2], 16) for i in (1, 3, 5))
+        bg += (f" background-image: linear-gradient(rgba({r},{g},{b},0.6), rgba({r},{g},{b},0.6));"
+               f" background-size: {line[1] * 100:.0f}% 2px; background-position: left bottom;"
+               " background-repeat: no-repeat;")
     return f".card {{ border-left-color: {colour}; }} .age {{ color: {text};{bg} }}"

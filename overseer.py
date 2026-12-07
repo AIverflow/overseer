@@ -138,6 +138,9 @@ class Row:
         self.turns = turns  # number of prompts the user sent in the session
         self.waiting = waiting  # what the agent waits for from the user ("" = not waiting)
         self.model = model.rsplit("/", 1)[-1].removeprefix("claude-")  # short form
+        self.cache_until = None  # epoch the prompt cache goes cold, None = unknown
+        self.cache_source = ""  # "hermes", "proven", "assumed" or "rule"
+        self.cache_at = None  # epoch of the last model request (a [[cache.rules]] ttl counts from it)
 
     @property
     def age(self):
@@ -146,8 +149,8 @@ class Row:
 
 # ---------------------------------------------------------------- Claude
 def claude_transcript(session_id):
-    """(model, context tokens, prompts, last error, epoch the last turn ended, epoch of the last reply) of a
-    session ("", None, None, None, None, None)."""
+    """(model, context tokens, prompts, last error, epoch the last turn ended, epoch of the last reply,
+    (cache_until, last reply) or None) of a session ("", None, None, None, None, None, None)."""
     for path in glob.glob(f"{CLAUDE_DIR}/projects/*/{session_id}.jsonl"):
         try:
             with open(path, "rb") as f:
@@ -165,8 +168,33 @@ def claude_transcript(session_id):
                 break
         if models or ctx:
             return ((models[-1] if models else ""), ctx, count_lines(path, b'"type":"user"', claude_prompt),
-                    claude_error(tail), claude_turn_end(tail), claude_last_reply(tail))
-    return "", None, None, None, None, None
+                    claude_error(tail), claude_turn_end(tail), claude_last_reply(tail), claude_cache(tail))
+    return "", None, None, None, None, None, None
+
+
+def claude_cache(tail):
+    """(cache_until, last reply epoch) from a transcript tail, else None. A read restarts the TTL, so the
+    deadline is the last main-thread reply + the tier (1 h or 5 min) of the latest cache write that shows it."""
+    last, tier = None, None
+    for line in reversed(tail.splitlines()):
+        if '"assistant"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+            if d.get("type") != "assistant" or d.get("isSidechain") or d["message"].get("model") == "<synthetic>":
+                continue
+            if last is None:
+                last = datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+            cc = (d["message"].get("usage") or {}).get("cache_creation") or {}
+            if int(cc.get("ephemeral_1h_input_tokens") or 0) > 0:
+                tier = 3600
+            elif int(cc.get("ephemeral_5m_input_tokens") or 0) > 0:
+                tier = 300
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if tier:
+            return last + tier, last
+    return None
 
 
 def claude_last_reply(tail):
@@ -311,7 +339,7 @@ def claude_rows():
             name = title or name
             # the app's deep link that opens exactly this session (its window alone shows whichever tab was last)
             url = f"claude://code/continue?session={local_id}" if local_id.startswith("local_") else None
-        tmodel, ctx, turns, err, ended, replied = claude_transcript(d.get("sessionId", ""))
+        tmodel, ctx, turns, err, ended, replied, cache = claude_transcript(d.get("sessionId", ""))
         if mode == "bg" and not (tmodel or ctx or turns):  # a spare worker nobody uses yet
             continue
         # a new session in a running CLI (/clear...) starts later than the process
@@ -327,6 +355,9 @@ def claude_rows():
                   # permission prompt, question, open dialog...
                   waiting=d.get("waitingFor") or "input" if d.get("status") == "waiting" else "", url=url,
                   provider="anthropic")  # Claude Code always runs on Anthropic
+        if cache:
+            row.cache_until, row.cache_at = cache
+            row.cache_source = "proven"
         # the job id names the job (parkedJobId points to it); it differs from the session id once forked
         row.bg_short = (d.get("jobId") or d.get("sessionId", "")[:8]) if mode == "bg" else None
         rows.append(row)
@@ -467,6 +498,28 @@ def hermes_provider(con, sid):
         return ""
 
 
+def hermes_cache(con, sid):
+    """(estimated_until, last request) of the session's prompt-cache clock, or None. A compaction since the
+    clock was written (more archived rows than its generation) makes the cache cold at once: until = request."""
+    try:
+        r = con.execute("SELECT json_extract(prompt_cache_clock, '$.estimated_until'), "
+                        "json_extract(prompt_cache_clock, '$.sent_at'), json_extract(prompt_cache_clock, '$.generation'), "
+                        "(SELECT COUNT(*) FROM messages WHERE session_id = s.id AND active = 0 AND compacted = 1) "
+                        "FROM sessions s WHERE id = ?", (sid,)).fetchone()
+    except sqlite3.Error:  # an older Hermes: no clock column
+        return None
+    if not r or r[0] is None:
+        return None
+    if r[2] is not None and r[2] != r[3]:
+        return (r[1] or 0.0), r[1]
+    return r[0], r[1]
+
+
+def set_cache(row, cache, source):
+    if cache:
+        row.cache_until, row.cache_at, row.cache_source = cache[0], cache[1], source
+
+
 def hermes_reason(db, sid):
     """(epoch, provider, 'HTTP 402: Insufficient Balance') from the session's last 'API call failed' line in the
     profile's logs/agent.log (the metrics file does not say why a call failed), else None."""
@@ -605,11 +658,12 @@ def hermes_desktop_rows():
                                 "ORDER BY timestamp DESC LIMIT 1", (sid,)).fetchone()
                 since = m[0] if m else act
                 if since >= started - 5:
-                    rows.append(Row("hermes-desktop", f"{prof} · {title or 'new chat'}", cwd or "",
+                    rows.append(row := Row("hermes-desktop", f"{prof} · {title or 'new chat'}", cwd or "",
                                     app, bool(m) and msg_busy(m[1], m[2]), since, model=model or "",
                                     ctx=hermes_ctx(mc), started=t0, turns=hermes_turns(con, sid),
                                     error=hermes_error(db, sid), url=f"hermes://open/{sid}",
                                     provider=hermes_provider(con, sid)))
+                    set_cache(row, hermes_cache(con, sid), "hermes")
             con.close()
         except sqlite3.Error:
             pass
@@ -698,7 +752,7 @@ def hermes_rows():
             profile = m.group(1)
         for pid, started, cwd in plist:
             since, busy, title, model, ctx, t0, turns, err = started, False, "", "", None, started, None, None
-            gate, provider = "", ""
+            gate, provider, cache = "", "", None
             if mine.get(pid):
                 try:
                     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)
@@ -709,6 +763,7 @@ def hermes_rows():
                     if r:
                         turns, err = hermes_turns(con, r[7]), hermes_error(db, r[7])
                         provider = hermes_provider(con, r[7])
+                        cache = hermes_cache(con, r[7])
                     con.close()
                     if r:
                         since, title, model, ctx, t0 = r[0], r[3] or "", r[4] or "", hermes_ctx(r[5]), r[6]
@@ -718,9 +773,10 @@ def hermes_rows():
                         busy = busy and not gate
                 except sqlite3.Error:
                     pass
-            rows.append(Row("hermes", f"{profile}" + (f" · {title}" if title else ""),
-                            cwd, pid, busy, since, model=model, ctx=ctx, started=t0, turns=turns, error=err,
-                            waiting=gate, provider=provider))
+            rows.append(row := Row("hermes", f"{profile}" + (f" · {title}" if title else ""),
+                                   cwd, pid, busy, since, model=model, ctx=ctx, started=t0, turns=turns, error=err,
+                                   waiting=gate, provider=provider))
+            set_cache(row, cache, "hermes")
     return rows
 
 
@@ -799,7 +855,7 @@ def opencode_rows():
         except sqlite3.Error:
             pass
         since, busy, title, model, ctx, t0, turns, err = started, False, "new session", "", None, started, None, None
-        gate, provider = "", ""
+        gate, provider, cache = "", "", None
         if sess:
             since, busy, title = sess[5] / 1000, sess[4] != "idle", sess[1] or "new session"
             t0 = sess[3] / 1000
@@ -814,6 +870,9 @@ def opencode_rows():
                     gate, busy = "approval?", False
                 # the provider sits under "model" in the message data (not at the top level)
                 provider = (msg.get("model") or {}).get("providerID", "") if isinstance(msg.get("model"), dict) else ""
+                done_at = (msg.get("time") or {}).get("completed")
+                if done_at:  # assumed: Anthropic's 5 min default, else the OpenAI-format 30 min
+                    cache = (done_at / 1000 + (300 if "claude" in model.lower() else 1800), done_at / 1000)
                 e = msg.get("error")
                 if isinstance(e, dict) and e.get("type") != "aborted":  # aborted = the user hit escape
                     err = (last[1] / 1000, f"{e.get('type', 'error')}: {str(e.get('message', ''))[:90]}")
@@ -829,6 +888,7 @@ def opencode_rows():
                 pass
         rows.append(Row("opencode", title, cwd, pid, busy, since, model=model, ctx=ctx, started=t0, turns=turns,
                         error=err, waiting=gate, provider=provider))
+        set_cache(rows[-1], cache, "assumed")
     con.close()
     return rows
 
@@ -892,10 +952,13 @@ def codex_row(kind, pid, thread, cwd=""):
     if not ro:
         return None
     title = (title.strip().splitlines() or [""])[0]
-    return Row(kind, (title[:70] + ("…" if len(title) > 70 else "")) or "new chat", tcwd or cwd, pid,
-               ro[1], ro[0], model=ro[2] or model or "", ctx=ro[3], window=ro[4], started=created,
-               turns=count_lines(path, b'"type":"task_started"'),
-               url=f"codex://threads/{tid}" if kind == "codex-desktop" else None, provider=provider or "")
+    row = Row(kind, (title[:70] + ("…" if len(title) > 70 else "")) or "new chat", tcwd or cwd, pid,
+              ro[1], ro[0], model=ro[2] or model or "", ctx=ro[3], window=ro[4], started=created,
+              turns=count_lines(path, b'"type":"task_started"'),
+              url=f"codex://threads/{tid}" if kind == "codex-desktop" else None, provider=provider or "")
+    # Codex sends no prompt_cache_options ttl by default (an optional per-turn PromptCacheTtl): the 30 min rule
+    set_cache(row, (ro[0] + 1800, ro[0]), "assumed")
+    return row
 
 
 def codex_desktop_rows():
@@ -948,8 +1011,36 @@ def all_rows():
     with collecting():
         rows = (claude_rows() + hermes_rows() + hermes_desktop_rows() + opencode_rows()
                 + codex_rows() + codex_desktop_rows())
+    apply_cache_rules(rows)
     rows.sort(key=lambda r: (not r.busy, not r.waiting, r.age))  # busy, waiting, then freshest
     return rows
+
+
+def apply_cache_rules(rows, rules=None):
+    """The first [[cache.rules]] matching a row (model regex, optional provider regex) sets its cache_until to
+    last activity + ttl, whatever the tool said."""
+    rules = config()["cache"]["rules"] if rules is None else rules
+    for r in rows:
+        for model, provider, ttl in rules:
+            if model.search(r.model or "") and (provider is None or provider.search(r.provider or "")):
+                r.cache_until, r.cache_source = (r.cache_at or r.since) + ttl, "rule"
+                break
+
+
+def cache_rules(raw):
+    """[(model regex, provider regex or None, ttl seconds)] from [[cache.rules]]; a broken rule is skipped
+    with one stderr line."""
+    out = []
+    for i, rule in enumerate(raw if isinstance(raw, list) else []):
+        try:
+            ttl = rule["ttl"]
+            if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
+                raise ValueError("ttl must be a positive number of minutes")
+            prov = rule.get("provider")
+            out.append((re.compile(str(rule["model"]), re.IGNORECASE), re.compile(str(prov), re.IGNORECASE) if prov else None, ttl * 60))
+        except (KeyError, TypeError, AttributeError, ValueError, re.error) as e:
+            print(f"overseer: cache rule {i + 1} ignored: {e!r}", file=sys.stderr)
+    return out
 
 
 # ---------------------------------------------------------------- config
@@ -1102,6 +1193,9 @@ DEFAULT_CONFIG = {
     "hide": {"after": 0},  # hide idle sessions (not waiting) after N s; 0 = never
     # what one line shows in minimal mode (on/off is a click, kept in state.json)
     "minimal": {"timer": True, "logo": True, "name": True, "provider": False, "model": False, "sign": True},
+    "cache": {"rules": []},  # compiled [(model re, provider re or None, ttl s)]
+    # countdown colour by time LEFT (file: minutes, here: seconds); timer mode itself is a click (state.json)
+    "timer": {"countdown_steps": [[0, "#ef4444"], [300, "#f5c518"], [900, "#22c55e"]]},
 }
 CONFIG_TEMPLATE = """# Overseer config. Reloaded live: save and the board updates.
 # No setting lives in both files: this file = what you type (colours, fields, rules);
@@ -1138,6 +1232,18 @@ name = true      # session name
 provider = false
 model = false
 sign = true      # ⚠ error / ? waits for you
+
+[cache]
+# First matching rule wins. Regex on the model id, optional regex on the provider id (anthropic, openrouter...).
+# ttl in minutes. A rule beats what the tool itself reports.
+# [[cache.rules]]
+# model = "deepseek"
+# provider = "^deepseek$"
+# ttl = 240
+
+[timer]  # display mode (age / countdown / underline): right-click > Timer
+# countdown and underline colour: [minutes of cache LEFT, colour]
+countdown_steps = [[0, "#ef4444"], [5, "#f5c518"], [15, "#22c55e"]]
 """
 FULL_W, MINI_W = 540, 300  # default window width: full rows / minimal mode
 _CFG = {"mtime": None, "cfg": DEFAULT_CONFIG}
@@ -1154,8 +1260,14 @@ def merge_config(user):
         out["colors"]["steps"] = sorted([m * 60, c] for m, c in steps)  # file: minutes
     else:
         out["colors"]["steps"] = DEFAULT_CONFIG["colors"]["steps"]
+    cd = (user or {}).get("timer", {}).get("countdown_steps")
+    if isinstance(cd, list) and cd and all(isinstance(c, list) and len(c) == 2 for c in cd):
+        out["timer"]["countdown_steps"] = sorted([m * 60, c] for m, c in cd)
+    else:
+        out["timer"]["countdown_steps"] = DEFAULT_CONFIG["timer"]["countdown_steps"]
     if "after" in (user or {}).get("hide", {}):
         out["hide"]["after"] = out["hide"]["after"] * 60
+    out["cache"]["rules"] = cache_rules((user or {}).get("cache", {}).get("rules", []))
     return out
 
 
@@ -1239,6 +1351,50 @@ def fmt_age(sec):
     if sec >= 60:
         return f"{sec // 60}m"
     return "<1m"
+
+
+TIMER_MODES = ("age", "countdown", "underline")
+
+
+def fmt_past(sec):
+    """Time since the cache went cold, whole units: '-3m', '-2h', '-3d'."""
+    sec = int(sec)
+    return f"-{sec // 86400}d" if sec >= 86400 else f"-{sec // 3600}h" if sec >= 3600 else f"-{max(1, sec // 60)}m"
+
+
+def timer_view(row, mode, now, cfg):
+    """(text, colour, fill, italic) of a row's timer pill. fill: cache left 0..1 (underline mode), else None."""
+    steps, colors = cfg["colors"]["steps"], cfg["colors"]
+    cd_steps = cfg["timer"]["countdown_steps"]
+    age = max(0, now - row.since)
+    if row.busy:
+        return "busy", colors["busy"], None, False
+    text, colour = fmt_age(age), age_colour(age, steps)
+    fill, italic = None, False
+    until = row.cache_until
+    left = None if until is None else until - now
+    cold = left is not None and left <= 0
+    if mode == "countdown":
+        if left is None:
+            italic = True
+        elif cold:
+            text, colour = "○ " + fmt_past(-left), steps[-1][1]
+        else:
+            text, colour = "● " + fmt_age(left), age_colour(left, cd_steps)
+    else:
+        if cold:  # whole hours past 1h so the pill stays short: "○ 22h"
+            text = "○ " + (f"{int(age) // 3600}h" if age >= 3600 else text)
+        if mode == "underline" and left is not None:
+            start = row.cache_at or row.since  # when the cache was last touched
+            fill = 0.0 if cold else max(0.0, min(1.0, left / (until - start))) if until > start else 1.0
+    if row.waiting:
+        colour = colors["waiting"]
+    return text, colour, fill, italic
+
+
+def line_colour(row, now, cfg):
+    """Underline colour: the countdown steps on the cache time left."""
+    return age_colour(max(0, row.cache_until - now), cfg["timer"]["countdown_steps"])
 
 
 def fmt_tok(n):
@@ -1340,6 +1496,14 @@ def fmt_meta(row, fields=None):
 
 
 PROVIDER_SHORT = {"anthropic": "anth", "openai": "oai", "openrouter": "or", "deepseek": "deep", "google": "goog"}
+
+
+def fmt_cache(row, now=None):
+    """'  cache 12m' (time left), '  cache cold', or '' when unknown."""
+    if row.cache_until is None:
+        return ""
+    left = row.cache_until - (now or time.time())
+    return f"  cache {fmt_age(left)}" if left > 0 else "  cache cold"
 
 
 def fmt_provider(row):
@@ -2171,6 +2335,9 @@ def run_gui(args):
     cur_theme = [args.theme or load_theme()]
     theme_css.load_from_data(THEMES[cur_theme[0]].encode())
     win = Gtk.Window(title="Overseer")
+    timer_mode = [load_state().get("timer", "age")]  # age / countdown / underline; right-click > Timer
+    if timer_mode[0] not in TIMER_MODES:
+        timer_mode[0] = "age"
     minimal = [bool(load_state().get("minimal"))]  # one line per session; toggled by ▭ / right-click
     win.set_default_size(MINI_W if minimal[0] else FULL_W, 120)
     win.set_keep_above(True)
@@ -2338,7 +2505,7 @@ def run_gui(args):
         # yacht's title bar is dark teak above white rows: its limits need the colours for dark surfaces
         limits_bar.set_markup(heat_percents(frame["limits"], "dark" if cur_theme[0] == "yacht" else cur_theme[0]))
         cfg = frame["cfg"]
-        f, steps = cfg["fields"], cfg["colors"]["steps"]
+        f = cfg["fields"]
         cw, cl = thresholds(cfg)  # live: a flag wins, else the config as it is now
         warn_s, limit_s = args.cli_warn or cw, args.cli_limit or cl
         left = f["align"] == "left"
@@ -2357,14 +2524,18 @@ def run_gui(args):
 
         for r in rows:
             card = css_class(Gtk.Box(spacing=10), "card", level(r, warn_s, limit_s))
-            age = css_class(Gtk.Label(label="busy" if r.busy else fmt_age(r.age)), "age")
+            now = time.time()
+            text, colour, fill, italic = timer_view(r, timer_mode[0], now, cfg)
+            age = css_class(Gtk.Label(), "age")
+            age.set_markup(f"<i>{escape(text)}</i>" if italic else escape(text))
+            if italic:
+                age.set_tooltip_text("cache lifetime unknown")
             age.set_width_chars(6)
             age.set_valign(Gtk.Align.CENTER)
-            colour = (cfg["colors"]["busy"] if r.busy else cfg["colors"]["waiting"] if r.waiting
-                      else age_colour(r.age, steps))  # idle: fades between the config steps
             if colour:
+                line = (line_colour(r, now, cfg), fill) if fill else None
                 prov = Gtk.CssProvider()
-                prov.load_from_data(age_css(cur_theme[0], colour).encode())
+                prov.load_from_data(age_css(cur_theme[0], colour, line).encode())
                 for w in (card, age):
                     w.get_style_context().add_provider(prov, Gtk.STYLE_PROVIDER_PRIORITY_USER)
             if minimal[0]:  # one line: only the [minimal] items, no bottom box, [fields] ignored
@@ -2540,6 +2711,19 @@ def run_gui(args):
         GLib.timeout_add(60, lambda: (ctx.remove_class("glitch"), False)[1])
         return False
 
+    def pick_timer(mode):
+        timer_mode[0] = mode
+        save_state("timer", mode)
+        refresh()
+
+    def timer_menu():
+        sub = Gtk.Menu()
+        for mode in TIMER_MODES:
+            item = Gtk.MenuItem(label=("✓ " if mode == timer_mode[0] else "    ") + mode)
+            item.connect("activate", lambda _i, m=mode: pick_timer(m))
+            sub.append(item)
+        return sub
+
     def theme_menu():
         sub = Gtk.Menu()
         for name in THEMES:
@@ -2601,6 +2785,9 @@ def run_gui(args):
         menu.append(item)
         parent = Gtk.MenuItem(label="Theme")
         parent.set_submenu(theme_menu())
+        menu.append(parent)
+        parent = Gtk.MenuItem(label="Timer")
+        parent.set_submenu(timer_menu())
         menu.append(parent)
         item = Gtk.MenuItem(label="Edit config…")
         item.connect("activate", lambda _i: subprocess.Popen(["xdg-open", ensure_config()]))
@@ -2752,7 +2939,7 @@ def main():
         for r in all_rows():
             print(f"{level(r, args.warn, args.limit):5} {'busy' if r.busy else fmt_age(r.age):>7} "
                   f"{r.kind:14} pid={r.pid:<8} {fmt_model(r):29} {busy_share(r):9} {fmt_up(r):10} {fmt_meta(r):30} {sparkline(r) if r.ctx else '':{SPARK_CHARS}} {r.name}  "
-                  f"{r.cwd.replace(HOME, '~')}")
+                  f"{r.cwd.replace(HOME, '~')}{fmt_cache(r)}")
     else:
         run_gui(args)
 

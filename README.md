@@ -4,7 +4,7 @@ A small always-on-top window that lists your running AI coding sessions (Claude 
 
 ![Overseer, dark theme](docs/screenshot-dark.png)
 
-**Read-only.** Overseer only reads the files and processes the tools already leave on disk. It never writes to a session, sends no prompt, kills nothing and makes no network call. The only thing it changes is the focus: a click brings another window or tab to the front.
+**Read-only for your sessions.** Overseer only reads the files and processes the tools already leave on disk. It never writes to a session, sends no prompt and makes no network call. It changes three things: the focus (a click brings another window or tab to the front), its own settings files, and, only if you pick **Close session…** and confirm, it stops that CLI session with SIGTERM. The files it writes are listed in [Files Overseer writes](#files-overseer-writes).
 
 ## Install
 
@@ -34,7 +34,7 @@ gsettings set org.gnome.shell enabled-extensions "$(gsettings get org.gnome.shel
 
 Without the extension the board still works; a click on a session that runs in a native Wayland window says what to install. The extension answers on `io.github.aiverflow.OverseerFocus` and, for a board installed before that name, on `org.overseer.Focus`. Only processes of your own session user can reach the session bus, and those can raise their own windows anyway. Windows that run on XWayland (VS Code, Electron apps, xterm) are raised with `xdotool` and need nothing more. On KDE the click needs `kdotool`; on sway `swaymsg` and on Hyprland `hyprctl`, both already installed.
 
-When one process owns several windows — every GNOME Terminal window, and all the OS windows of a single-instance kitty — a pid alone does not say which window to raise. The extension therefore takes a window number as well: kitty numbers its OS windows in creation order and Overseer passes the one holding the tab. When nothing names the window (GNOME Terminal), Overseer remembers the window it found for that session and raises that same one on every click, so a click never wanders off to another window; the title bar says which one came up (`ok (win 2/2)`, `win 2/2, no tab`). The first click guesses from the order the sessions started, the oldest one sitting in the first window of its process; if the guess is wrong, right-click the row and pick **Next window of this terminal** until it appears, or name it directly in **Window of this terminal ▸ window N/M** (the extension lists the windows they own, so the menu is there before the first click). The board keeps that window for the session in `~/.cache/overseer/windows.json`, so a restart does not have to learn it again; a window opened or closed renumbers them, and the memory is then dropped rather than raising a stranger. The memory lives in the board, not in the Shell: a click on the board gives the board the focus, so from inside the extension the focused window is never one of the process's own and it could only re-raise the window it raised last.
+When one process owns several windows — every GNOME Terminal window, and all the OS windows of a single-instance kitty — a pid alone does not say which window to raise. The extension therefore takes a window number as well: kitty numbers its OS windows in creation order and Overseer passes the one holding the tab. When nothing names the window (GNOME Terminal), Overseer remembers the window it found for that session and raises that same one on every click, so a click never wanders off to another window; the title bar says which one came up (`ok (win 2/2)`, `win 2/2, no tab`). The first click guesses from the order the sessions started, the oldest one sitting in the first window of its process; if the guess is wrong, right-click the row and pick **Next window of this terminal** until it appears, or name it directly in **Window of this terminal ▸ window N/M** (the extension lists the windows they own, so the menu is there before the first click). The board keeps that window for the session in `state.json` (next to the config), so a restart does not have to learn it again; a window opened or closed renumbers them, and the memory is then dropped rather than raising a stranger. The memory lives in the board, not in the Shell: a click on the board gives the board the focus, so from inside the extension the focused window is never one of the process's own and it could only re-raise the window it raised last.
 
 ### kitty
 
@@ -110,23 +110,48 @@ An empty board (or an empty `--list`) means no session is running: start Claude 
 
 ### What a row shows
 
-- Top line: session name, share of the last 30 min spent working, session age, model.
-- Bottom line: folder and git branch, number of prompts, memory, context size, and a small timeline of the context over 30 min.
+- Left: the **timer pill** (see [Timer modes](#timer-modes)).
+- Top line: session name, share of the last 30 min spent working, uptime, the **model pill** and the sign.
+- Bottom line: folder and git branch, memory, turns, context size, and a small timeline of the context over 30 min.
+- The model pill shows the provider first, short: `anth opus-5-5`. Short names: `anth` (Anthropic, always for Claude Code rows), `oai`, `or`, `deep`, `goog`; any other provider, its first 4 letters. Turn it off with `[fields] provider = false`.
+- Times have no seconds: `<1m`, `4m`, `1h05m`.
 
 | Colour / sign | Meaning |
 |---|---|
-| grey | the agent is working |
-| green → yellow → red → brown | idle since: fades green to yellow over 5 min (the prompt cache window), to red at 1 h, then towards brown-black. Steps set in the config |
-| purple `?` | the agent waits for you (permission prompt, question). Click it to see what for |
+| blue (`[colors] busy`) | the agent is working (the pill says `busy`) |
+| green → yellow → red → brown | idle time: fades green to yellow at 5 min (the prompt cache window), to red at 1 h, then towards brown-black. Steps set in `[colors]` |
+| purple `?` | the agent waits for you (permission prompt, question). Click it to see what for. The pill turns purple too |
 | yellow `⚠` | an API error in the last 30 min. Click it to read it |
 
 A desktop notification pops up when a session finishes or starts waiting for you (`--no-notify` turns it off).
 
+### Timer modes
+
+The timer pill has three modes. Pick one with right-click > **Timer**; the choice is kept in `state.json`.
+
+| Mode | The pill shows | Colour |
+|---|---|---|
+| `age` (default) | idle time, e.g. `4m` | the idle colours above |
+| `countdown` | cache time left: `● 12m` | by time left, `[timer] countdown_steps`: red, yellow, green |
+| `underline` | idle time, with a line under it that empties as the cache runs out | the line uses the countdown colours |
+
+| Sign | Meaning |
+|---|---|
+| `○` before the time | the prompt cache is cold. In countdown mode: `○ -3m` = cold for 3 min |
+| `●` before the time | the cache is warm (countdown mode) |
+| italic time (countdown mode) | cache lifetime unknown: no data for this session (for example local models). The tooltip says so |
+
+### Minimal mode
+
+One line per session: timer, logo and name at the start; model pill and sign at the end. The items are set in `[minimal]`. Toggle with the **▭** button or right-click > **Minimal**.
+
 ### Mouse
 
 - **Click a row**: the terminal tab, pane or app window of that session comes to the front. This changes the focused window, on purpose. Tabs are switched for kitty and Konsole, panes for tmux and herdr; GNOME Terminal is raised without its tab, so it says so. The full matrix is in [Terminals](#terminals-what-a-click-can-select).
-- **Right-click a row**: hide that session until its process ends, or pick a theme.
-- **◐ button**: next theme. Themes: dark, light, terminal, terminal-light, crt, steampunk, cga, yacht.
+- **Right-click a row**: hide it until its process ends; **Next window of this terminal** or **Window of this terminal ▸**; **Close session…** (CLI rows only; it asks, then sends SIGTERM).
+- **Right-click anywhere in the list**: **Minimal** (on/off), **Theme ▸**, **Timer ▸** (age, countdown, underline), **Edit config…**, and **Show hidden sessions** when some are hidden.
+- **◐ button**: the theme menu. Themes: dark, light, terminal, terminal-light, crt, steampunk, cga, yacht.
+- **▭ button**: minimal mode on/off (same as right-click > Minimal).
 
 | steampunk | yacht |
 |---|---|
@@ -145,14 +170,45 @@ A desktop notification pops up when a session finishes or starts waiting for you
 | `--list` | | print once and exit |
 | `--next` | | focus the session waiting for you, else the one closest to losing its cache. Bind it to a keyboard shortcut |
 | `--focus PID` | | focus the terminal tab or app window of process PID and exit |
+| `--uninstall` | | list every file Overseer put on this machine, ask, then remove them. See [Files Overseer writes](#files-overseer-writes) |
+| `--yes` | | with `--uninstall`: do not ask |
+| `--help` | | show all options |
 
 ### Config
 
 `~/.config/overseer/config.toml` (created with comments on first run; right-click > *Edit config…* opens it). Reloaded live.
 
-- `[colors] steps`: `[idle minutes, colour]`, faded in between; `busy`, `waiting` (approval) colours.
-- `[fields]`: turn each field on/off (model, uptime, busy, folder, branch, memory, turns, context, percent, chart); `align = "left"` or `"right"`. Columns stay aligned.
-- `[hide] after`: hide idle sessions after N minutes (0 = never).
+**Rule:** `config.toml` = what you type (colours, fields, rules). `state.json`, next to it = what you pick by clicking (theme, timer mode, minimal, hidden sessions, terminal windows). No setting is in both files.
+
+| Section | What it sets |
+|---|---|
+| `[colors]` | `steps`: `[idle minutes, colour]`, faded in between; `busy`, `waiting` (approval) colours |
+| `[fields]` | turn each field on/off: `provider` (in the model pill), model, uptime, busy, folder, branch, memory, turns, context, percent, chart. `align = "left"` or `"right"`. Columns stay aligned |
+| `[hide]` | `after`: hide idle sessions after N minutes (0 = never) |
+| `[minimal]` | the items of one line in minimal mode: `timer`, `logo`, `name`, `provider`, `model`, `sign` |
+| `[cache]` | `[[cache.rules]]`: the prompt-cache lifetime per model (see [Prompt cache](#prompt-cache)) |
+| `[timer]` | `countdown_steps`: `[minutes of cache left, colour]` for the countdown and underline modes |
+
+## Prompt cache
+
+The timer needs the time left on each session's prompt cache. Overseer does not ask the tool. It works it out from what each tool leaves on disk:
+
+| Tool | Where the time left comes from | Kind |
+|---|---|---|
+| Hermes (CLI and desktop) | Hermes's own prompt-cache clock in its session database | read |
+| Claude Code | the cache tier in the transcript (1 h or 5 min) counted from the last reply | read |
+| Codex | 30 min after the last reply | assumed |
+| OpenCode | 5 min after the last reply for Claude models, 30 min for others | assumed |
+| no data | the pill shows the idle time in italic (countdown mode) | unknown |
+
+**Rules override it.** A `[[cache.rules]]` block in `config.toml` sets the lifetime of the matching sessions. First match wins. `ttl` is in minutes, counted from the last reply. `model` is a regex on the model id; `provider` (optional) is a regex on the provider id (`anthropic`, `deepseek`...).
+
+```toml
+[[cache.rules]]
+model = "deepseek"
+provider = "^deepseek$"
+ttl = 240   # minutes (example value)
+```
 
 ## Supported tools
 
@@ -212,6 +268,30 @@ fi
 ### OpenAI / Codex
 
 Not supported yet. Codex has no status line script to hook. It logs the limits in its session files (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, events `token_count`, field `payload.rate_limits`), but Overseer does not read them yet.
+
+## Files Overseer writes
+
+| What | Where | Written by | `--uninstall` removes it |
+|---|---|---|---|
+| config | `~/.config/overseer/config.toml` | Overseer writes the commented template on first run; you edit it | yes, the whole folder |
+| saved choices | `~/.config/overseer/state.json` | Overseer, on each click | yes, with the folder |
+| cache: art | `~/.cache/overseer/art/` | Overseer, at each start (theme textures) | yes, the whole cache folder |
+| cache: limits | `~/.cache/overseer/limits.json` | your status line script (see [Account limits bar](#account-limits-bar-optional)) | yes, with the cache folder |
+| autostart | `~/.config/autostart/overseer.desktop` | you, from the README | only if its `Exec=` line runs `overseer.py` |
+| GNOME focus extension | `~/.local/share/gnome-shell/extensions/overseer-focus@theo/` | you, from the README | yes, after disabling it |
+| status line lines | `~/.claude/statusline.sh` | you, from the README | no: it prints a hint |
+| the clone | the folder with `overseer.py` | you | no: it prints the path |
+
+If `OVERSEER_CONFIG` is set to a config file, its folder is the config folder. If that folder is not named `overseer`, `--uninstall` removes only `config.toml` and `state.json` in it.
+
+### Remove everything
+
+```bash
+python3 overseer.py --uninstall        # lists what exists, asks first
+python3 overseer.py --uninstall --yes  # no question
+```
+
+Close Overseer first. Then remove the status line lines and the clone folder yourself, as the hints say.
 
 ## License
 

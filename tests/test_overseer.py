@@ -1043,10 +1043,6 @@ class State(unittest.TestCase):
         migrate.assert_not_called()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Config(unittest.TestCase):
     def test_merge_keeps_defaults_and_drops_unknown(self):
         c = overseer.merge_config({"fields": {"model": False, "bogus": 1}, "hide": {"after": 120}, "x": {}})
@@ -1194,3 +1190,138 @@ class UninstallTargets(unittest.TestCase):
             desk.write_text("[Desktop Entry]\nExec=python3 /x/overseer.py\n")
             paths = [p for p, _ in overseer.uninstall_targets(home)]
             self.assertEqual(paths, [str(cfg), str(cache), str(desk), str(ext)])
+
+
+class PromptCache(unittest.TestCase):
+    def hermes_db(self, clock):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = os.path.join(d.name, "state.db")
+        con = sqlite3.connect(path)
+        con.execute("CREATE TABLE sessions (id TEXT, prompt_cache_clock TEXT)")
+        con.execute("CREATE TABLE messages (session_id TEXT, active INT, compacted INT)")
+        con.execute("INSERT INTO sessions VALUES ('s', ?)", (json.dumps(clock) if clock else None,))
+        con.commit()
+        return con
+
+    def test_hermes_clock(self):
+        con = self.hermes_db({"estimated_until": 1796609982.5, "sent_at": 1796608182.0, "generation": 0})
+        self.assertEqual(overseer.hermes_cache(con, "s"), (1796609982.5, 1796608182.0))
+
+    def test_hermes_null_clock(self):
+        self.assertIsNone(overseer.hermes_cache(self.hermes_db(None), "s"))
+
+    def test_hermes_compacted_is_cold(self):
+        con = self.hermes_db({"estimated_until": 2000.0, "sent_at": 1000.0, "generation": 0})
+        con.execute("INSERT INTO messages VALUES ('s', 0, 1)")
+        self.assertEqual(overseer.hermes_cache(con, "s"), (1000.0, 1000.0))
+
+    def test_hermes_no_column(self):
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE sessions (id TEXT)")
+        self.assertIsNone(overseer.hermes_cache(con, "s"))
+
+    @staticmethod
+    def line(ts, m5=0, h1=0):
+        return json.dumps({"type": "assistant", "timestamp": ts, "message": {"model": "claude-opus-5-5", "usage": {
+            "cache_creation": {"ephemeral_5m_input_tokens": m5, "ephemeral_1h_input_tokens": h1}}}})
+
+    T1, T2 = "2026-12-07T10:00:00.000Z", "2026-12-07T10:05:00.000Z"
+    E1 = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc).timestamp()
+
+    def test_claude_1h(self):
+        self.assertEqual(overseer.claude_cache(self.line(self.T1, h1=1372)), (self.E1 + 3600, self.E1))
+
+    def test_claude_5m(self):
+        self.assertEqual(overseer.claude_cache(self.line(self.T1, m5=50)), (self.E1 + 300, self.E1))
+
+    def test_claude_read_only_uses_earlier_tier(self):
+        tail = "\n".join([self.line(self.T1, h1=10), self.line(self.T2)])
+        self.assertEqual(overseer.claude_cache(tail), (self.E1 + 300 + 3600, self.E1 + 300))
+
+    def test_claude_no_split(self):
+        self.assertIsNone(overseer.claude_cache(self.line(self.T1)))
+
+    def row(self, model, provider):
+        r = overseer.Row("hermes", "n", "", 1, False, 1000.0, model=model, provider=provider)
+        r.cache_until, r.cache_at, r.cache_source = 5000.0, 900.0, "hermes"
+        return r
+
+    def test_rule_model_only(self):
+        rules = overseer.cache_rules([{"model": "deepseek", "ttl": 240}])
+        r = self.row("deepseek-flash", "deepseek")
+        overseer.apply_cache_rules([r], rules)
+        self.assertEqual((r.cache_until, r.cache_source), (900.0 + 240 * 60, "rule"))
+
+    def test_rule_model_and_provider(self):
+        rules = overseer.cache_rules([{"model": "deepseek", "provider": "^openrouter$", "ttl": 10},
+                                      {"model": "deepseek", "provider": "^deepseek$", "ttl": 20}])
+        r = self.row("deepseek-flash", "deepseek")
+        overseer.apply_cache_rules([r], rules)
+        self.assertEqual(r.cache_until, 900.0 + 20 * 60)
+
+    def test_no_match_keeps_tool_value(self):
+        r = self.row("opus-5-5", "anthropic")
+        overseer.apply_cache_rules([r], overseer.cache_rules([{"model": "deepseek", "ttl": 20}]))
+        self.assertEqual((r.cache_until, r.cache_source), (5000.0, "hermes"))
+
+    def test_bad_rules_ignored(self):
+        with mock.patch("sys.stderr", new=io.StringIO()) as err:
+            rules = overseer.cache_rules([{"model": "(", "ttl": 5}, {"model": "x"}, {"model": "ok", "ttl": 5}])
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(err.getvalue().count("\n"), 2)
+
+    def test_merge_config_and_list_text(self):
+        self.assertEqual(len(overseer.merge_config({"cache": {"rules": [{"model": "a", "ttl": 1}]}})["cache"]["rules"]), 1)
+        self.assertEqual(overseer.merge_config({})["cache"]["rules"], [])
+        r = self.row("m", "p")
+        self.assertEqual(overseer.fmt_cache(r, now=5000.0 - 720), "  cache 12m")
+        self.assertEqual(overseer.fmt_cache(r, now=6000.0), "  cache cold")
+        r.cache_until = None
+        self.assertEqual(overseer.fmt_cache(r), "")
+
+
+
+class TimerView(unittest.TestCase):
+    NOW = 1_000_000.0
+    CFG = overseer.DEFAULT_CONFIG
+
+    def r(self, left=None, age=600, ttl=3600, **kw):
+        x = row(since=self.NOW - age, **kw)
+        if left is not None:
+            x.cache_until = self.NOW + left
+            x.cache_at = x.cache_until - ttl
+        return x
+
+    def view(self, x, mode):
+        return overseer.timer_view(x, mode, self.NOW, self.CFG)
+
+    def test_countdown(self):
+        self.assertEqual(self.view(self.r(12 * 60), "countdown")[0], "● 12m")
+        text, colour, _, _ = self.view(self.r(30), "countdown")
+        red, green, _ = overseer._rgb(colour)
+        self.assertEqual(text, "● <1m")
+        self.assertTrue(red > 200 and green < 100, colour)  # red (30 s into the fade to yellow)
+        text, colour, _, _ = self.view(self.r(-180), "countdown")
+        self.assertEqual((text, colour), ("○ -3m", self.CFG["colors"]["steps"][-1][1]))
+        self.assertEqual(self.view(self.r(-7200), "countdown")[0], "○ -2h")
+        text, _, fill, italic = self.view(self.r(), "countdown")
+        self.assertEqual((text, fill, italic), ("10m", None, True))
+
+    def test_age(self):
+        self.assertEqual(self.view(self.r(-60), "age")[0], "○ " + overseer.fmt_age(600))
+        self.assertEqual(self.view(self.r(60), "age")[:2],
+                         ("10m", overseer.age_colour(600, self.CFG["colors"]["steps"])))
+
+    def test_underline(self):
+        self.assertAlmostEqual(self.view(self.r(1800), "underline")[2], 0.5)
+        self.assertEqual(self.view(self.r(-10), "underline")[2], 0)
+        self.assertIsNone(self.view(self.r(), "underline")[2])
+
+    def test_waiting_and_busy(self):
+        for mode in overseer.TIMER_MODES:
+            self.assertEqual(self.view(self.r(60, waiting="input"), mode)[1], "#a855f7")
+            self.assertEqual(self.view(self.r(60, busy=True), mode)[:2], ("busy", "#3b82f6"))
+
+if __name__ == "__main__":
+    unittest.main()
