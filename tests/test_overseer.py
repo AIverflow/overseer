@@ -1323,5 +1323,21 @@ class TimerView(unittest.TestCase):
             self.assertEqual(self.view(self.r(60, waiting="input"), mode)[1], "#a855f7")
             self.assertEqual(self.view(self.r(60, busy=True), mode)[:2], ("busy", "#3b82f6"))
 
+
+class ScaleCss(unittest.TestCase):
+    def test_scales_every_font_size(self):
+        css = ".a { font-size: 12px; } .b { font-size:10px; padding: 4px; }"
+        self.assertEqual(overseer.scale_css(css, 1.5), ".a { font-size: 18px; } .b { font-size: 15px; padding: 4px; }")
+
+    def test_bytes_and_identity(self):
+        self.assertEqual(overseer.scale_css(b"x { font-size: 8px; }", 1.0), b"x { font-size: 8px; }")
+        self.assertEqual(overseer.scale_css(b"x { font-size: 8px; }", 0.7), b"x { font-size: 6px; }")
+
+    def test_clamp_zoom(self):
+        self.assertEqual(overseer.clamp_zoom(5), 2.0)
+        self.assertEqual(overseer.clamp_zoom(0.1), 0.7)
+        self.assertEqual(overseer.clamp_zoom(1.1000001), 1.1)
+        self.assertEqual(overseer.clamp_zoom("junk"), 1.0)
+
 if __name__ == "__main__":
     unittest.main()

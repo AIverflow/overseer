@@ -46,6 +46,10 @@ def heat_percents(text, theme="dark"):
 CSS = b"""
 * { font-family: "Ubuntu Sans", "Noto Sans", sans-serif; }
 window, list { background: #0f1115; }
+/* No dark rounded band (client-side decoration shadow/border) around the window. */
+decoration, window.csd decoration, window.solid-csd decoration {
+  box-shadow: none; border: none; margin: 0; border-radius: 0; }
+window.csd, window.csd headerbar, window.csd headerbar.titlebar { border-radius: 0; }
 headerbar {
   min-height: 26px; padding: 2px 6px; border: none; box-shadow: none;
   background: #0f1115; border-bottom: 1px solid #1c1f26;

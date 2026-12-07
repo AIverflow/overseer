@@ -1176,6 +1176,27 @@ def migrate_state(cache_dir, state_path):
         os.remove(old[k])
 
 
+ZOOM_MIN, ZOOM_MAX = 0.7, 2.0  # Ctrl+wheel / Ctrl +/-/0, in steps of 0.1
+
+
+def clamp_zoom(f):
+    """A zoom factor kept in range and on the 0.1 grid; junk from state.json: 1.0."""
+    try:
+        f = float(f)
+    except (TypeError, ValueError):
+        return 1.0
+    return round(min(ZOOM_MAX, max(ZOOM_MIN, f)), 1)
+
+
+def scale_css(css, factor):
+    """Every `font-size: Npx` of the CSS (str or bytes) times factor, rounded to a whole px."""
+    def one(m):
+        return f"font-size: {max(1, round(float(m.group(1)) * factor))}px"
+    text = css.decode() if isinstance(css, bytes) else css
+    out = re.sub(r"font-size:\s*(\d+(?:\.\d+)?)px", one, text)
+    return out.encode() if isinstance(css, bytes) else out
+
+
 def load_theme():
     name = load_state().get("theme")
     return name if name in THEMES else "dark"
@@ -2321,25 +2342,31 @@ def run_gui(args):
 
     Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
     css = Gtk.CssProvider()
-    css.load_from_data(CSS)
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
                                              Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     theme_css = Gtk.CssProvider()  # the chosen theme, on top of the base CSS
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), theme_css,
                                              Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
     mini_css = Gtk.CssProvider()  # minimal mode's tighter cards, over any theme
-    mini_css.load_from_data(MINIMAL_CSS)
+    zoom = [clamp_zoom(load_state().get("zoom", 1.0))]  # Ctrl+wheel / Ctrl +/-/0
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), mini_css,
                                              Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
     write_art()
     cur_theme = [args.theme or load_theme()]
-    theme_css.load_from_data(THEMES[cur_theme[0]].encode())
+
+    def load_css():
+        """Base, theme and minimal CSS, with their font sizes at the current zoom."""
+        css.load_from_data(scale_css(CSS, zoom[0]))
+        theme_css.load_from_data(scale_css(THEMES[cur_theme[0]], zoom[0]).encode())
+        mini_css.load_from_data(scale_css(MINIMAL_CSS, zoom[0]))
+
+    load_css()
     win = Gtk.Window(title="Overseer")
     timer_mode = [load_state().get("timer", "age")]  # age / countdown / underline; right-click > Timer
     if timer_mode[0] not in TIMER_MODES:
         timer_mode[0] = "age"
     minimal = [bool(load_state().get("minimal"))]  # one line per session; toggled by ▭ / right-click
-    win.set_default_size(MINI_W if minimal[0] else FULL_W, 120)
+    win.set_default_size(round((MINI_W if minimal[0] else FULL_W) * zoom[0]), 120)
     win.set_keep_above(True)
     win.connect("destroy", Gtk.main_quit)
     # Own compact title bar instead of the window manager's one.
@@ -2392,6 +2419,8 @@ def run_gui(args):
     def logo(kind, px=22):
         """The product icon, px wide; 22 has the '>_' terminal badge, the small minimal one does not."""
         product = kind.split("-")[0]
+        badged = px >= 22 and not kind.endswith("-desktop")
+        px = round(px * zoom[0])
         if theme.lookup_icon(icons[product], px, 0):  # has_icon() misses /usr/share/pixmaps
             icon = Gtk.Image.new_from_icon_name(icons[product], Gtk.IconSize.DND)
             icon.set_pixel_size(px)
@@ -2400,7 +2429,7 @@ def run_gui(args):
         box = Gtk.Overlay()
         box.add(icon)
         box.set_size_request(px + 6, px + 4)
-        if px >= 22 and not kind.endswith("-desktop"):
+        if badged:
             badge = css_class(Gtk.Label(label=">_"), "badge")
             badge.set_halign(Gtk.Align.END)
             badge.set_valign(Gtk.Align.END)
@@ -2494,7 +2523,59 @@ def run_gui(args):
         minimal[0] = on
         save_state("minimal", on)
         refresh()
-        win.resize(MINI_W if on else FULL_W, 1)  # 1: as short as the rows allow
+        win.resize(round((MINI_W if on else FULL_W) * zoom[0]), 1)  # 1: as short as the rows allow
+
+    def fit_height():
+        """Shrink the window to its rows, keeping the width the user dragged it to."""
+        win.resize(win.get_size()[0], 1)  # 1: as short as the rows allow
+
+    def set_zoom(f):
+        f = clamp_zoom(f)
+        if f == zoom[0]:
+            return
+        zoom[0] = f
+        save_state("zoom", f)
+        load_css()
+        refresh()  # logos are drawn at a zoomed px size
+        base = MINI_W if minimal[0] else FULL_W
+        # the width follows the zoom: base width x zoom, so zooming out shrinks it back too
+        w = round(base * f)
+        # after the relayout, or the old (wider) content still holds the width when zooming out
+        GLib.idle_add(lambda: win.resize(w, 1) and False)
+        status.set_text(f"zoom {round(f * 100)}%")
+
+    def on_zoom_key(_w, ev):
+        if not ev.state & Gdk.ModifierType.CONTROL_MASK:
+            return False
+        k = ev.keyval
+        if k in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+            set_zoom(zoom[0] + 0.1)
+        elif k in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            set_zoom(zoom[0] - 0.1)
+        elif k in (Gdk.KEY_0, Gdk.KEY_KP_0):
+            set_zoom(1.0)
+        else:
+            return False
+        return True
+
+    def on_zoom_scroll(_w, ev):
+        if not ev.state & Gdk.ModifierType.CONTROL_MASK:
+            return False
+        d = ev.direction
+        if d == Gdk.ScrollDirection.SMOOTH:
+            dy = ev.get_scroll_deltas()[2]
+            d = Gdk.ScrollDirection.UP if dy < 0 else Gdk.ScrollDirection.DOWN if dy > 0 else None
+        if d == Gdk.ScrollDirection.UP:
+            set_zoom(zoom[0] + 0.1)
+        elif d == Gdk.ScrollDirection.DOWN:
+            set_zoom(zoom[0] - 0.1)
+        return True
+
+    win.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+    win.connect("key-press-event", on_zoom_key)
+    win.connect("scroll-event", on_zoom_scroll)
+
+    shown_rows = [None]  # row count at the last refresh: a change fits the height
 
     def refresh():
         """Draw the last collection (GTK thread)."""
@@ -2610,6 +2691,9 @@ def run_gui(args):
         if time.monotonic() - status_shown[0] > STATUS_HOLD_S:
             status.set_text(f"{len(rows)}{hidden} · {time.strftime('%H:%M:%S')}")
         listbox.show_all()
+        if len(rows) != shown_rows[0]:
+            shown_rows[0] = len(rows)
+            fit_height()
         return True
 
     def toggle(key):
@@ -2691,8 +2775,9 @@ def run_gui(args):
     def pick_theme(name):
         cur_theme[0] = name
         save_theme(name)
-        theme_css.load_from_data(THEMES[name].encode())
+        load_css()
         refresh()  # the heat colours depend on the theme
+        fit_height()  # paddings and fonts differ: no empty band left at the bottom
 
     def glitch():
         """CRT theme: a short colour-split flicker at random moments (CSS class 'glitch' on the window)."""
