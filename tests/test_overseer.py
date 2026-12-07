@@ -1177,3 +1177,20 @@ class Provider(unittest.TestCase):
         with mock.patch.object(overseer, "CLAUDE_DIR", cdir):
             rows = overseer.claude_rows()
         self.assertEqual([r.provider for r in rows], ["anthropic"])
+
+
+class UninstallTargets(unittest.TestCase):
+    def test_lists_and_skips(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.assertEqual(overseer.uninstall_targets(home), [])
+            cfg = Path(home, ".config/overseer"); cfg.mkdir(parents=True)
+            cache = Path(home, ".cache/overseer"); cache.mkdir(parents=True)
+            ext = Path(home, ".local/share/gnome-shell/extensions/overseer-focus@theo"); ext.mkdir(parents=True)
+            auto = Path(home, ".config/autostart"); auto.mkdir(parents=True)
+            desk = auto / "overseer.desktop"
+            desk.write_text("[Desktop Entry]\nExec=python3 /x/other.py\n")
+            paths = [p for p, _ in overseer.uninstall_targets(home)]
+            self.assertEqual(paths, [str(cfg), str(cache), str(ext)])
+            desk.write_text("[Desktop Entry]\nExec=python3 /x/overseer.py\n")
+            paths = [p for p, _ in overseer.uninstall_targets(home)]
+            self.assertEqual(paths, [str(cfg), str(cache), str(desk), str(ext)])

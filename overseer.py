@@ -959,6 +959,75 @@ STATE = os.path.join(os.path.dirname(CONFIG), "state.json")
 OLD_CACHE = f"{HOME}/.cache/overseer"
 
 
+def uninstall_targets(home, config_dir=None, cache_dir=None, config_name="config.toml"):
+    """What Overseer put on this machine and still exists, as [(path, why)]. Pure: only looks."""
+    config_dir = config_dir or os.path.join(home, ".config", "overseer")
+    cache_dir = cache_dir or os.path.join(home, ".cache", "overseer")
+    out = []
+    if os.path.basename(os.path.normpath(config_dir)) == "overseer":
+        if os.path.isdir(config_dir):
+            out.append((config_dir, "config and saved choices"))
+    else:  # custom OVERSEER_CONFIG folder: never remove the folder, only our two files
+        for name, why in ((config_name, "config"), ("state.json", "saved choices")):
+            if os.path.isfile(os.path.join(config_dir, name)):
+                out.append((os.path.join(config_dir, name), why))
+    if os.path.isdir(cache_dir):
+        out.append((cache_dir, "cache (art, limits.json)"))
+    desktop = os.path.join(home, ".config", "autostart", "overseer.desktop")
+    try:
+        with open(desktop) as f:
+            if any(ln.startswith("Exec=") and "overseer.py" in ln for ln in f):
+                out.append((desktop, "autostart entry"))
+    except (OSError, UnicodeDecodeError):
+        pass
+    ext = os.path.join(home, ".local", "share", "gnome-shell", "extensions", "overseer-focus@theo")
+    if os.path.isdir(ext):
+        out.append((ext, "GNOME focus extension"))
+    return out
+
+
+def uninstall(yes=False):
+    """--uninstall: list, ask, remove. Returns the exit code."""
+    targets = uninstall_targets(HOME, os.path.dirname(CONFIG), OLD_CACHE, os.path.basename(CONFIG))
+    if targets:
+        print("Overseer files on this machine (close Overseer first if it is running):")
+        for path, why in targets:
+            print(f"  {path}  ({why})")
+        if not yes:
+            try:
+                answer = input("Remove these? [y/N] ").strip().lower()
+            except EOFError:
+                answer = ""
+            if answer not in ("y", "yes"):
+                print("nothing removed")
+                return 0
+    else:
+        print("no Overseer files found")
+    failed = False
+    real_home = os.path.realpath(HOME) == os.path.realpath(os.path.expanduser(f"~{os.environ.get('USER', '')}"))
+    for path, _ in targets:
+        if path.endswith("overseer-focus@theo") and real_home and shutil.which("gnome-extensions"):
+            subprocess.run(["gnome-extensions", "disable", "overseer-focus@theo"],
+                           capture_output=True, check=False)
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+            print(f"removed {path}")
+        except OSError as e:
+            failed = True
+            print(f"failed {path}: {e}")
+    try:
+        with open(os.path.join(HOME, ".claude", "statusline.sh")) as f:
+            if ".cache/overseer" in f.read():
+                print("remove the Overseer lines from ~/.claude/statusline.sh (see README, Account limits bar)")
+    except (OSError, UnicodeDecodeError):
+        pass
+    print(f"delete the folder {os.path.dirname(os.path.abspath(__file__))} yourself")
+    return 1 if failed else 0
+
+
 # No setting lives in both files. config.toml = what the user types (colours, fields, rules).
 # state.json = what the user picks by clicking (theme, timer mode, minimal on/off, hidden sessions,
 # window memory). Saving config.toml (live reload) never touches state.json, and the other way round.
@@ -2662,7 +2731,11 @@ def main():
     ap.add_argument("--focus", type=int, metavar="PID", help="focus terminal tab / app window of PID and exit")
     ap.add_argument("--next", action="store_true",
                     help="focus the session to handle next (waiting for you, else cache closest to expiry)")
+    ap.add_argument("--uninstall", action="store_true", help="remove every file Overseer put on this machine")
+    ap.add_argument("--yes", action="store_true", help="with --uninstall: do not ask")
     args = ap.parse_args()
+    if args.uninstall:
+        sys.exit(uninstall(args.yes))
     ensure_config()  # the file is there to be found and edited
     if not os.environ.get("OVERSEER_CONFIG"):
         migrate_state(OLD_CACHE, STATE)  # one time: the old ~/.cache/overseer files into state.json
