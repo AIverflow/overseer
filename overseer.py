@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Overseer: always-on-top list of live AI coding sessions (Claude, Hermes, OpenCode, Codex, Antigravity — CLI and desktop apps).
+"""Overseer: always-on-top list of live AI coding sessions (Claude Code, Codex, OpenCode, Hermes, Antigravity — CLI and desktop apps).
 
 Row: top = name, busy share (last 30 min), session age, model; bottom = folder + git branch, turns,
 memory, context size, and a timeline of the context produced over 30 min.
 Age colour: fades through the steps in ~/.config/overseer/config.toml (green, yellow at 5 min, red at 1 h,
-brown-black later); grey while busy. The config also picks the fields shown and hides dead sessions.
+brown-black later); blue while busy. The config also picks the fields shown and hides dead sessions.
 A yellow ⚠ (error in the last 30 min) or purple ? (waiting for you) opens a detail line when clicked.
-Click a row to focus its terminal (tmux, kitty, Konsole, herdr) or app window.
+Click a row to focus its terminal (tmux, kitty, Konsole, herdr, GNOME Terminal) or app window.
 On Wayland the board re-execs itself on XWayland to stay on top, and a click raises the window through
 gnome-extension/ (or kdotool, swaymsg, hyprctl). A terminal that owns several windows (GNOME Terminal) is
 asked which one shows the session: its tab's title is marked for an instant, a tab behind another one is
@@ -1234,10 +1234,32 @@ def agy_desktop_rows():
             if since >= started - 5]
 
 
+SOURCE_ERRORS = {}  # source name -> error of its last read; separate from _CFG["errors"], which a config re-read rebuilds
+_SOURCE_REPORTED = set()  # (name, error) already written to stderr
+
+
+def source_error_lines():
+    """[(status, tooltip)] for each source whose last read failed."""
+    return [(f"{n}: read error", f"{n}: read error: {e}") for n, e in SOURCE_ERRORS.items()]
+
+
 def all_rows():
+    sources = (("claude", claude_rows), ("hermes", hermes_rows), ("hermes-desktop", hermes_desktop_rows),
+               ("opencode", opencode_rows), ("codex", codex_rows), ("codex-desktop", codex_desktop_rows),
+               ("agy", agy_rows), ("agy-desktop", agy_desktop_rows))
+    rows, errors = [], {}
     with collecting():
-        rows = (claude_rows() + hermes_rows() + hermes_desktop_rows() + opencode_rows()
-                + codex_rows() + codex_desktop_rows() + agy_rows() + agy_desktop_rows())
+        for name, fn in sources:
+            try:
+                rows += fn()
+            except Exception as e:  # noqa: BLE001  one tool's unreadable file must not hide the others
+                errors[name] = f"{type(e).__name__} {e}"
+    SOURCE_ERRORS.clear()
+    SOURCE_ERRORS.update(errors)
+    for name, err in errors.items():
+        if (name, err) not in _SOURCE_REPORTED:
+            _SOURCE_REPORTED.add((name, err))
+            print(f"{name}: read error: {err}", file=sys.stderr)
     apply_cache_rules(rows)
     rows.sort(key=lambda r: (not r.busy, not r.waiting, r.age))  # busy, waiting, then freshest
     return rows
@@ -1256,7 +1278,7 @@ def apply_cache_rules(rows, rules=None):
 
 def cache_rules(raw):
     """[(model regex, provider regex or None, ttl seconds)] from [[cache.rules]]; a broken rule is skipped
-    with one stderr line."""
+    with one config error."""
     out = []
     for i, rule in enumerate(raw if isinstance(raw, list) else []):
         try:
@@ -1266,7 +1288,7 @@ def cache_rules(raw):
             prov = rule.get("provider")
             out.append((re.compile(str(rule["model"]), re.IGNORECASE), re.compile(str(prov), re.IGNORECASE) if prov else None, ttl * 60))
         except (KeyError, TypeError, AttributeError, ValueError, re.error) as e:
-            print(f"overseer: cache rule {i + 1} ignored: {e!r}", file=sys.stderr)
+            config_error(f"cache rule {i + 1} ignored: {e!r}")
     return out
 
 
@@ -1298,9 +1320,10 @@ def uninstall_targets(home, config_dir=None, cache_dir=None, config_name="config
                 out.append((desktop, "autostart entry"))
     except (OSError, UnicodeDecodeError):
         pass
-    ext = os.path.join(home, ".local", "share", "gnome-shell", "extensions", "overseer-focus@theo")
-    if os.path.isdir(ext):
-        out.append((ext, "GNOME focus extension"))
+    for uuid in EXT_UUIDS:  # current name and the one before the rename
+        ext = os.path.join(home, ".local", "share", "gnome-shell", "extensions", uuid)
+        if os.path.isdir(ext):
+            out.append((ext, "GNOME focus extension"))
     return out
 
 
@@ -1324,9 +1347,9 @@ def uninstall(yes=False):
     failed = False
     real_home = os.path.realpath(HOME) == os.path.realpath(os.path.expanduser(f"~{os.environ.get('USER', '')}"))
     for path, _ in targets:
-        if path.endswith("overseer-focus@theo") and real_home and shutil.which("gnome-extensions"):
-            subprocess.run(["gnome-extensions", "disable", "overseer-focus@theo"],
-                           capture_output=True, check=False)
+        uuid = os.path.basename(path)
+        if uuid in EXT_UUIDS and real_home and shutil.which("gnome-extensions"):
+            subprocess.run(["gnome-extensions", "disable", uuid], capture_output=True, check=False)
         try:
             if os.path.isdir(path) and not os.path.islink(path):
                 shutil.rmtree(path)
@@ -1434,7 +1457,7 @@ def save_theme(name):
 
 
 DEFAULT_CONFIG = {
-    # in the file: minutes; here, after merge_config: seconds. 2nd step = orange, 3rd = red (level names)
+    # in the file: minutes; here, after merge_config: seconds. 2nd step = yellow, 3rd = red (level names)
     "colors": {"steps": [[0, "#22c55e"], [300, "#f5c518"], [3600, "#ef4444"], [14400, "#3a1a10"]],
                "busy": "#3b82f6", "waiting": "#a855f7"},
     "fields": {**dict.fromkeys(FIELDS, True), "align": "right"},
@@ -1450,8 +1473,8 @@ CONFIG_TEMPLATE = """# Overseer config. Reloaded live: save and the board update
 # state.json next to it = what you pick by clicking (theme, hidden sessions, windows...), written by Overseer.
 
 [colors]
-# [idle minutes, colour]; between two steps the colour fades.
-# steps 2 and 3 are also the orange / red levels (--list, --next).
+# [idle minutes, colour]; colours are "#rrggbb"; between two steps the colour fades.
+# steps 2 and 3 are also the yellow / red levels (--list, --next).
 steps = [[0, "#22c55e"], [5, "#f5c518"], [60, "#ef4444"], [240, "#3a1a10"]]
 busy = "#3b82f6"     # working
 waiting = "#a855f7"  # waits for your approval / answer
@@ -1494,7 +1517,36 @@ sign = true      # ⚠ error / ? waits for you
 countdown_steps = [[0, "#ef4444"], [5, "#f5c518"], [15, "#22c55e"]]
 """
 FULL_W, MINI_W = 540, 300  # default window width: full rows / minimal mode
-_CFG = {"mtime": None, "cfg": DEFAULT_CONFIG}
+_CFG = {"mtime": None, "cfg": DEFAULT_CONFIG, "errors": []}  # errors: the problems of the file as last read
+
+
+def config_error(msg):
+    """Record one problem of the config file (shown in the title bar, printed once per re-read)."""
+    _CFG["errors"].append(msg)
+
+
+def _is_hex(c):
+    return isinstance(c, str) and re.fullmatch(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})", c) is not None
+
+
+def _full_hex(c):
+    c = c.lower()
+    return "#" + "".join(ch * 2 for ch in c[1:]) if len(c) == 4 else c
+
+
+def _colour_steps(raw, name):
+    """[[seconds, '#rrggbb']] sorted from a file list of [minutes, colour], or None (with one config error)
+    when the list is malformed, a minute is not a number or a colour is not #rgb / #rrggbb."""
+    if not (isinstance(raw, list) and raw and all(isinstance(s, list) and len(s) == 2 for s in raw)):
+        config_error(f'{name} ignored: expected a list of [minutes, "#rrggbb"]')
+        return None
+    out = []
+    for m, c in raw:
+        if isinstance(m, bool) or not isinstance(m, (int, float)) or not _is_hex(c):
+            config_error(f'{name} ignored: {[m, c]!r} is not [minutes, "#rrggbb"]')
+            return None
+        out.append([m * 60, _full_hex(c)])
+    return sorted(out)
 
 
 def merge_config(user):
@@ -1503,16 +1555,18 @@ def merge_config(user):
     for sec, vals in (user or {}).items():
         if sec in out and isinstance(vals, dict):
             out[sec].update({k: v for k, v in vals.items() if k in out[sec]})
-    steps = (user or {}).get("colors", {}).get("steps")
-    if isinstance(steps, list) and steps and all(isinstance(s, list) and len(s) == 2 for s in steps):
-        out["colors"]["steps"] = sorted([m * 60, c] for m, c in steps)  # file: minutes
-    else:
-        out["colors"]["steps"] = DEFAULT_CONFIG["colors"]["steps"]
-    cd = (user or {}).get("timer", {}).get("countdown_steps")
-    if isinstance(cd, list) and cd and all(isinstance(c, list) and len(c) == 2 for c in cd):
-        out["timer"]["countdown_steps"] = sorted([m * 60, c] for m, c in cd)
-    else:
-        out["timer"]["countdown_steps"] = DEFAULT_CONFIG["timer"]["countdown_steps"]
+    colors, tm = (user or {}).get("colors", {}), (user or {}).get("timer", {})
+    for key in ("busy", "waiting"):  # these reach CSS through age_css, which reads #rrggbb
+        if key in colors:
+            if _is_hex(colors[key]):
+                out["colors"][key] = _full_hex(colors[key])
+            else:
+                config_error(f'colors {key} ignored: {colors[key]!r} is not "#rrggbb"')
+                out["colors"][key] = DEFAULT_CONFIG["colors"][key]
+    steps = _colour_steps(colors["steps"], "colors steps") if "steps" in colors else None
+    out["colors"]["steps"] = steps or DEFAULT_CONFIG["colors"]["steps"]
+    cd = _colour_steps(tm["countdown_steps"], "timer countdown_steps") if "countdown_steps" in tm else None
+    out["timer"]["countdown_steps"] = cd or DEFAULT_CONFIG["timer"]["countdown_steps"]
     if "after" in (user or {}).get("hide", {}):
         out["hide"]["after"] = out["hide"]["after"] * 60
     out["cache"]["rules"] = cache_rules((user or {}).get("cache", {}).get("rules", []))
@@ -1528,13 +1582,20 @@ def config():
     if mtime != _CFG["mtime"]:
         _CFG["mtime"] = mtime
         _CFG["cfg"] = DEFAULT_CONFIG
+        _CFG["errors"] = []
         if mtime is not None:
             try:
                 import tomllib
-                with open(CONFIG, "rb") as f:
-                    _CFG["cfg"] = merge_config(tomllib.load(f))
-            except (OSError, ValueError, ImportError) as e:
-                print(f"overseer: config {CONFIG} ignored: {e}")
+            except ImportError:
+                config_error("config.toml needs Python 3.11 (tomllib); using the defaults")
+            else:
+                try:
+                    with open(CONFIG, "rb") as f:
+                        _CFG["cfg"] = merge_config(tomllib.load(f))
+                except (OSError, ValueError) as e:
+                    config_error(f"config {CONFIG} ignored: {e}")
+        for msg in _CFG["errors"]:
+            print(f"overseer: {msg}", file=sys.stderr)
     return _CFG["cfg"]
 
 
@@ -1649,7 +1710,7 @@ def fmt_tok(n):
     return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{round(n / 1000)}k" if n >= 1000 else str(n)
 
 
-SPARK_SECS, SPARK_CHARS = 1800, 16  # timeline: last 30 min; as text 16 characters (~1m53s each)
+SPARK_SECS = 1800  # timeline: last 30 min
 SPARK_BARS, SPARK_PITCH, SPARK_H = 48, 2, 14  # in the window: 48 thin bars (~38 s each), 2 px apart, 14 px high
 HISTORY = {}  # row key -> [(epoch, ctx tokens or None, busy)], in memory only (starts when the board starts)
 _GIT = {}  # cwd -> (epoch, "main*"): git is asked once a minute per folder
@@ -1687,12 +1748,6 @@ def spark_values(row, slots, now=None):
         prev = c
     peak = max(added)
     return [(d / peak) ** 0.5 if d else 0 for d in added]
-
-
-def sparkline(row, now=None):
-    """'▁▁▃▁█▂▁▁': the timeline as text (for --list), SPARK_CHARS characters, ▁ = nothing added."""
-    return "".join("▁" if not v else "▁▂▃▄▅▆▇█"[1 + min(6, int(v * 7))]
-                   for v in spark_values(row, SPARK_CHARS, now))
 
 
 def busy_share(row):
@@ -1738,7 +1793,10 @@ def fmt_ctx(row, percent=True):
 def fmt_meta(row, fields=None):
     """'1.3 GB · 7 turns · 156k/475k (33%) ctx': memory (a desktop app: the whole app), turns, context size."""
     f = fields or DEFAULT_CONFIG["fields"]
-    return " · ".join(p for p in (fmt_mem(row.pid) if f["memory"] else "",
+    mem = fmt_mem(row.pid) if f["memory"] else ""
+    if mem and row.kind.endswith("-desktop"):
+        mem += " app"
+    return " · ".join(p for p in (mem,
                                   f"{row.turns} turns" if row.turns and f["turns"] else "",
                                   fmt_ctx(row, f["percent"]) if f["context"] else "") if p)
 
@@ -3231,7 +3289,11 @@ def run_gui(args):
         hidden = f" · {total - len(rows)} hidden" if total > len(rows) else ""
         # A click's result stays readable for a few seconds: the refresh used to wipe it at once.
         if time.monotonic() - status_shown[0] > STATUS_HOLD_S:
-            status.set_text(f"{len(rows)}{hidden} · {time.strftime('%H:%M:%S')}")
+            src = source_error_lines()
+            errs = list(_CFG["errors"]) + [t for _, t in src]
+            head = ("config error" if _CFG["errors"] else "") or ", ".join(s for s, _ in src)
+            status.set_text(head or f"{len(rows)}{hidden} · {time.strftime('%H:%M:%S')}")
+            status.set_tooltip_text("\n".join(errs) if errs else None)
         listbox.show_all()
         if len(rows) != shown_rows[0]:
             shown_rows[0] = len(rows)
@@ -3521,20 +3583,29 @@ def visible_rows(cfg=None, show_idle=False):
     return keep, len(rows)
 
 
-def next_row(rows, limit):
+def next_row(rows, limit, now=None):
     """The session to handle next: one waiting for you (oldest first), else the idle one closest
-    to losing its cache, else the most recent idle one. None if all are busy."""
+    to losing its cache, else the most recent idle one. None if all are busy.
+    A row without cache data counts as warm for `limit` s after its last activity."""
+    now = time.time() if now is None else now
     idle = [r for r in rows if not r.busy]
     waiting = [r for r in idle if r.waiting]
-    alive = [r for r in idle if r.age < limit]
-    if waiting or alive:
-        return max(waiting or alive, key=lambda r: r.age)
-    return min(idle, key=lambda r: r.age, default=None)
+    if waiting:
+        return max(waiting, key=lambda r: max(0, now - r.since))
+    left = {}
+    for r in idle:
+        t = r.cache_until - now if r.cache_until is not None else limit - max(0, now - r.since)
+        if t > 0:
+            left[id(r)] = t
+    warm = [r for r in idle if id(r) in left]
+    if warm:
+        return min(warm, key=lambda r: left[id(r)])
+    return min(idle, key=lambda r: max(0, now - r.since), default=None)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("--warn", type=int, default=0, help="orange after N s idle (default: config, 300)")
+    ap.add_argument("--warn", type=int, default=0, help="yellow after N s idle (default: config, 300)")
     ap.add_argument("--limit", type=int, default=0, help="red after N s idle (default: config, 3600)")
     ap.add_argument("--interval", type=int, default=10, help="refresh period in s (default 10)")
     ap.add_argument("--no-notify", dest="notify", action="store_false",
@@ -3565,7 +3636,7 @@ def main():
     elif args.list:
         for r in all_rows():
             print(f"{level(r, args.warn, args.limit):5} {'busy' if r.busy else fmt_age(r.age):>7} "
-                  f"{r.kind:14} pid={r.pid:<8} {fmt_model(r):29} {busy_share(r):9} {fmt_up(r):10} {fmt_meta(r):30} {sparkline(r) if r.ctx else '':{SPARK_CHARS}} {r.name}  "
+                  f"{r.kind:14} pid={r.pid:<8} {fmt_model(r):29} {fmt_up(r):10} {fmt_meta(r):30} {r.name}  "
                   f"{r.cwd.replace(HOME, '~')}{fmt_cache(r)}")
     else:
         run_gui(args)

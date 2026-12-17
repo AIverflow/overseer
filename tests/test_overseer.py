@@ -60,6 +60,66 @@ class Levels(unittest.TestCase):
         self.assertIs(overseer.next_row([fresh, old, waiting], 300), waiting)
         self.assertIs(overseer.next_row([gone, row(name="g2", since=now - 1200)], 300), gone)  # all late: most recent
 
+    def test_next_row_cache_branches(self):
+        now = 1_000_000.0
+
+        def cached(mins):
+            r = row(name=f"c{mins}", since=now - mins * 60)
+            r.cache_until = now - mins * 60 + 3600
+            return r
+        waiting = row(name="w", since=now - 5, waiting="y/n")
+        a, b, c = cached(10), cached(20), cached(40)
+        self.assertIs(overseer.next_row([a, b, c, waiting], 300, now), waiting)
+        self.assertIs(overseer.next_row([a, b, c], 300, now), c)  # least cache time left
+        n1, n2 = row(name="n1", since=now - 60), row(name="n2", since=now - 200)
+        self.assertIs(overseer.next_row([n1, n2], 300, now), n2)  # no cache data: the warn rule
+        cold = [row(name="k1", since=now - 900), row(name="k2", since=now - 2000)]
+        cold[0].cache_until = now - 10
+        self.assertIs(overseer.next_row(cold, 300, now), cold[0])  # all cold: most recent
+
+
+class SourceIsolation(unittest.TestCase):
+    def setUp(self):
+        overseer._SOURCE_REPORTED.clear()
+
+    def patched(self):
+        ok = row(name="fine")
+        names = ["claude_rows", "hermes_rows", "hermes_desktop_rows", "opencode_rows", "codex_rows",
+                 "codex_desktop_rows", "agy_rows", "agy_desktop_rows"]
+        stack = [mock.patch.object(overseer, n, return_value=[]) for n in names]
+        stack[0] = mock.patch.object(overseer, "claude_rows", return_value=[ok])
+        stack[4] = mock.patch.object(overseer, "codex_rows", side_effect=KeyError("startedAt"))
+        return stack
+
+    def test_all_rows_reports_failing_source(self):
+        from contextlib import ExitStack
+        with ExitStack() as st:
+            for p in self.patched():
+                st.enter_context(p)
+            st.enter_context(mock.patch.object(overseer, "apply_cache_rules"))
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                rows = overseer.all_rows()
+                overseer.all_rows()
+        self.assertEqual([r.name for r in rows], ["fine"])
+        self.assertIn("codex", overseer.SOURCE_ERRORS)
+        self.assertEqual(err.getvalue().count("codex: read error"), 1)  # once, not per refresh
+
+    def test_list_prints_rows_and_error(self):
+        from contextlib import ExitStack
+        with ExitStack() as st:
+            for p in self.patched():
+                st.enter_context(p)
+            st.enter_context(mock.patch.object(overseer, "apply_cache_rules"))
+            st.enter_context(mock.patch.object(overseer, "ensure_config"))
+            st.enter_context(mock.patch.dict(os.environ, {"OVERSEER_CONFIG": "/nonexistent"}))
+            st.enter_context(mock.patch.object(sys, "argv", ["overseer", "--list"]))
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                overseer.main()
+        self.assertIn("fine", out.getvalue())
+        self.assertIn("codex: read error: KeyError 'startedAt'", err.getvalue())
+
 
 class Limits(unittest.TestCase):
     def setUp(self):
@@ -1410,6 +1470,42 @@ class Config(unittest.TestCase):
         self.assertEqual(c["colors"]["steps"], overseer.DEFAULT_CONFIG["colors"]["steps"])
         self.assertEqual(overseer.thresholds(c), (300, 3600))
 
+    def test_broken_toml_recorded_then_cleared(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.toml")
+            with open(path, "w") as f:
+                f.write("[colors\nsteps = ")
+            saved = dict(overseer._CFG)
+            try:
+                with mock.patch.object(overseer, "CONFIG", path), mock.patch("sys.stderr", io.StringIO()) as err:
+                    overseer._CFG["mtime"] = None
+                    self.assertIs(overseer.config(), overseer.DEFAULT_CONFIG)
+                    self.assertEqual(len(overseer._CFG["errors"]), 1)
+                    self.assertIn("ignored", err.getvalue())
+                    with open(path, "w") as f:
+                        f.write("[hide]\nafter = 1\n")
+                    os.utime(path, (1, 12345))
+                    self.assertEqual(overseer.config()["hide"]["after"], 60)
+                    self.assertEqual(overseer._CFG["errors"], [])
+            finally:
+                overseer._CFG.update(saved)
+
+    def test_bad_colours_keep_default_steps_with_one_message(self):
+        default = overseer.DEFAULT_CONFIG["colors"]["steps"]
+        saved = overseer._CFG["errors"]
+        try:
+            for bad in ([[0, "green"], [5, "yellow"]], [[0, "#12"]], [["5", "#112233"]]):
+                overseer._CFG["errors"] = []
+                c = overseer.merge_config({"colors": {"steps": bad}})
+                self.assertEqual(c["colors"]["steps"], default)
+                self.assertEqual(len(overseer._CFG["errors"]), 1)
+            overseer._CFG["errors"] = []
+            c = overseer.merge_config({"colors": {"steps": [[1, "#abc"], [0, "#112233"]], "busy": "blue"}})
+            self.assertEqual(c["colors"]["steps"], [[0, "#112233"], [60, "#aabbcc"]])
+            self.assertEqual(len(overseer._CFG["errors"]), 1)  # busy only
+        finally:
+            overseer._CFG["errors"] = saved
+
     def test_age_colour_fades(self):
         steps = [[0, "#000000"], [100, "#ffffff"]]
         self.assertEqual(overseer.age_colour(0, steps), "#000000")
@@ -1538,6 +1634,23 @@ class UninstallTargets(unittest.TestCase):
             paths = [p for p, _ in overseer.uninstall_targets(home)]
             self.assertEqual(paths, [str(cfg), str(cache), str(desk), str(ext)])
 
+    def test_lists_both_extension_names(self):
+        with tempfile.TemporaryDirectory() as home:
+            new = Path(home, ".local/share/gnome-shell/extensions/overseer-focus@aiverflow.github.io")
+            old = Path(home, ".local/share/gnome-shell/extensions/overseer-focus@theo")
+            new.mkdir(parents=True); old.mkdir(parents=True)
+            paths = [p for p, _ in overseer.uninstall_targets(home)]
+            self.assertEqual(sorted(paths), sorted([str(new), str(old)]))
+
+
+class DesktopMemory(unittest.TestCase):
+    def test_desktop_app_memory_says_app(self):
+        with mock.patch.object(overseer, "rss_mb", return_value=128):
+            desk = overseer.Row("hermes-desktop", "x", "/", 1, False, 0)
+            cli = overseer.Row("hermes", "x", "/", 1, False, 0)
+            self.assertEqual(overseer.fmt_meta(desk), "128 MB app")
+            self.assertEqual(overseer.fmt_meta(cli), "128 MB")
+
 
 class PromptCache(unittest.TestCase):
     def hermes_db(self, clock):
@@ -1613,10 +1726,14 @@ class PromptCache(unittest.TestCase):
         self.assertEqual((r.cache_until, r.cache_source), (5000.0, "hermes"))
 
     def test_bad_rules_ignored(self):
-        with mock.patch("sys.stderr", new=io.StringIO()) as err:
+        saved = overseer._CFG["errors"]
+        overseer._CFG["errors"] = []
+        try:
             rules = overseer.cache_rules([{"model": "(", "ttl": 5}, {"model": "x"}, {"model": "ok", "ttl": 5}])
-        self.assertEqual(len(rules), 1)
-        self.assertEqual(err.getvalue().count("\n"), 2)
+            self.assertEqual(len(rules), 1)
+            self.assertEqual(len(overseer._CFG["errors"]), 2)  # one config error per broken rule
+        finally:
+            overseer._CFG["errors"] = saved
 
     def test_merge_config_and_list_text(self):
         self.assertEqual(len(overseer.merge_config({"cache": {"rules": [{"model": "a", "ttl": 1}]}})["cache"]["rules"]), 1)
