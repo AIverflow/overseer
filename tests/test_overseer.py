@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -241,6 +242,33 @@ class CloseSession(unittest.TestCase):
         app = overseer.Row("claude-desktop", "x", "/", os.getpid(), False, 0)
         self.assertEqual(overseer.close_session(app), "app: not closed")
 
+    def test_a_cli_with_no_chat_takes_nobody_s_session(self):
+        """Three CLIs in one folder: two started seconds apart, chatting, and one just opened. The rows of
+        a session appear with the first message, long after the id the CLI gave it at its start."""
+        def sid(epoch, tail):
+            return time.strftime("%Y%m%d_%H%M%S", time.localtime(epoch)) + "_" + tail
+        t = 1_800_000_000
+        ses1, ses2 = sid(t + 2, "3b00c0"), sid(t + 11, "2c5b11")
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "state.db")
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE sessions (id TEXT, started_at REAL, cwd TEXT, source TEXT)")
+            con.execute("CREATE TABLE messages (session_id TEXT, timestamp REAL)")
+            # (id, first message = started_at, last message): ses2 is still busy when the third CLI opens
+            for s, first, last in ((ses1, t + 390, t + 392), (ses2, t + 27, t + 600)):
+                con.execute("INSERT INTO sessions VALUES (?, ?, '/w', 'cli')", (s, first))
+                con.execute("INSERT INTO messages VALUES (?, ?)", (s, last))
+            con.commit()
+            con.close()
+            procs = [(1, t, "/w"), (2, t + 9, "/w"), (3, t + 410, "/w")]
+            self.assertEqual(overseer.hermes_assign(db, procs), {1: ses1, 2: ses2})
+
+    def test_birth_comes_from_the_id(self):
+        epoch = time.mktime((2026, 12, 17, 20, 6, 48, 0, 0, -1))
+        self.assertEqual(overseer.hermes_birth("20261217_200648_3b00c0", 5.0), epoch)
+        self.assertEqual(overseer.hermes_birth("s-old", 5.0), 5.0)
+        self.assertEqual(overseer.hermes_birth("20261399_250000_x", 5.0), 5.0)
+
 
 class ClaudeJobs(unittest.TestCase):
     """claude_rows() on a fake CLAUDE_CONFIG_DIR; the pid files point to real `sleep` processes."""
@@ -440,6 +468,15 @@ class ProcTable(unittest.TestCase):
             self.assertIs(overseer.procs(), first)
         self.assertIsNone(overseer._PROCS)
         self.assertIsNot(overseer.procs(), first)
+
+    def test_start_time_does_not_move(self):
+        """A row with nothing else to date it keys on its process's start: the same number every refresh."""
+        first = overseer.proc_start_epoch(os.getpid())
+        time.sleep(0.05)
+        self.assertEqual(overseer.proc_start_epoch(os.getpid()), first)
+        self.assertLess(time.time() - 3600, first)  # this test process started moments ago: an epoch
+        self.assertLessEqual(first, time.time() + 1)  # btime is whole seconds: up to one early, never late
+        self.assertIsNone(overseer.proc_start_epoch(2 ** 22 + 1))  # above the largest pid Linux hands out
 
 
 class HermesSessions(unittest.TestCase):
@@ -789,16 +826,92 @@ class WindowChoice(unittest.TestCase):
     def row(self, pid, started, name="s"):
         return overseer.Row(kind="hermes", name=name, cwd="/w", pid=pid, busy=0, since=0, started=started)
 
-    def test_the_oldest_session_of_a_terminal_is_in_the_first_window(self):
-        old, new = self.row(10, 1000.0), self.row(11, 2000.0)  # two sessions, one terminal process
-        with mock.patch.object(overseer, "window_pid", lambda pid, table=None: 99):
-            self.assertEqual(overseer.window_guess([new, old], old), 0)  # creation order, not row order
-            self.assertEqual(overseer.window_guess([new, old], new), 1)
+    # gnome-terminal-server 50 owns three windows; its tabs run the shells 60, 61, 62 (60 oldest).
+    # 61 runs a tmux client (70) attached to session "0": its panes run the sessions 80 and 81.
+    TABLE: ClassVar[dict] = {50: (1, 0, 0, b"gnome-terminal-server", b""),
+                             62: (50, 3, 300, b"zsh", b""), 60: (50, 1, 100, b"zsh", b""),
+                             61: (50, 2, 200, b"zsh", b""), 70: (61, 2, 210, b"tmux: client", b""),
+                             80: (90, 7, 400, b"claude", b""), 81: (90, 8, 500, b"hermes", b""),
+                             90: (1, 0, 150, b"tmux: server", b""), 1: (0, 0, 0, b"systemd", b"")}
 
-    def test_a_session_in_another_terminal_is_not_counted(self):
-        mine, other = self.row(10, 1000.0), self.row(12, 500.0)
-        with mock.patch.object(overseer, "window_pid", lambda pid, table=None: 99 if pid == 10 else 98):
-            self.assertEqual(overseer.window_guess([other, mine], mine), 0)
+    def ancestors(self, pid):
+        chain = []
+        while pid in self.TABLE and pid > 1:
+            chain.append(pid)
+            pid = self.TABLE[pid][0]
+        return chain
+
+    def tmux_where(self, pid):
+        return ("/sock", f"%{pid}", 70, None) if pid in (80, 81) else None
+
+    def patched(self):
+        return (mock.patch.object(overseer, "ancestors", self.ancestors),
+                mock.patch.object(overseer, "tmux_where", self.tmux_where),
+                mock.patch.object(overseer, "environ", lambda pid: {}),
+                mock.patch.object(overseer, "proc_start_epoch", lambda pid: 1000.0 + pid))
+
+    def test_every_pane_of_one_tmux_session_sits_in_the_tab_of_its_client(self):
+        p = self.patched()
+        with p[0], p[1], p[2], p[3]:
+            self.assertEqual(overseer.tab_of(80, self.TABLE), (50, 61))
+            self.assertEqual(overseer.tab_of(81, self.TABLE), (50, 61))  # the same tab: the same window
+            self.assertEqual(overseer.tab_of(70, self.TABLE), (50, 61))
+
+    def test_a_session_outside_tmux_sits_in_its_own_tab(self):
+        self.TABLE = {**WindowChoice.TABLE, 95: (62, 3, 350, b"claude", b"")}  # this test's own table
+        p = self.patched()
+        with p[0], p[1], p[2], p[3]:
+            self.assertEqual(overseer.tab_of(95, self.TABLE), (50, 62))
+
+    def test_a_tmux_session_nobody_attached_has_no_tab(self):
+        with mock.patch.object(overseer, "tmux_where", lambda pid: ("/sock", "%1", None, "not attached")), \
+                mock.patch.object(overseer, "environ", lambda pid: {}):
+            self.assertIsNone(overseer.tab_of(80, self.TABLE))
+
+    def test_the_oldest_tab_of_a_terminal_is_in_the_first_window(self):
+        self.assertEqual(overseer.window_guess(50, 60, self.TABLE), 0)  # creation order, not table order
+        self.assertEqual(overseer.window_guess(50, 61, self.TABLE), 1)
+        self.assertEqual(overseer.window_guess(50, 62, self.TABLE), 2)
+        self.assertEqual(overseer.window_guess(50, 99, self.TABLE), -1)  # not one of its tabs: no idea
+
+    def test_the_panes_of_one_tmux_session_ask_for_one_window(self):
+        """The bug: the two panes of one tmux session learned two windows, and a click on a Claude row
+        raised the window of another tmux session, running Hermes."""
+        claude, hermes = self.row(80, 1.0, "claude"), self.row(81, 2.0, "hermes")
+        p = self.patched()
+        with p[0], p[1], p[2], p[3], mock.patch.object(overseer, "procs", lambda: self.TABLE):
+            key, asked = overseer.window_to_ask(claude, {})
+            self.assertEqual((key, asked), (("tab", 61, 1061.0), 1))
+            self.assertEqual(overseer.window_to_ask(hermes, {}), (key, 1))
+            learned = {key: (2, 3)}  # the user named the third window for that tab
+            self.assertEqual(overseer.window_to_ask(claude, learned), (key, 2))
+            self.assertEqual(overseer.window_to_ask(hermes, learned), (key, 2))
+
+    def test_next_window_steps_from_what_a_click_would_ask(self):
+        r = self.row(80, 1.0)
+        p = self.patched()
+        with p[0], p[1], p[2], p[3], mock.patch.object(overseer, "procs", lambda: self.TABLE):
+            key = ("tab", 61, 1061.0)
+            self.assertEqual(overseer.window_to_ask(r, {key: (2, 3)}, advance=True), (key, 0))  # wraps
+            self.assertEqual(overseer.window_to_ask(r, {}, advance=True, count_of=lambda o: (3, [])), (key, 2))
+            self.assertEqual(overseer.window_to_ask(r, {}, advance=True, count_of=lambda o: None), (key, -1))
+
+    def test_a_desktop_row_asks_for_no_window(self):
+        r = self.row(80, 1.0)
+        r.url = "claude://x"
+        self.assertEqual(overseer.window_to_ask(r, {}), (None, -1))
+
+    def test_only_a_window_named_in_the_menu_is_learned(self):
+        key, learned = ("tab", 61, 5.0), {}
+        self.assertFalse(overseer.learn_window(learned, key, overseer.Raise("ok (win 3/3)", 2, 3), named=False))
+        self.assertEqual(learned, {})  # a guess that came up is still only a guess
+        self.assertTrue(overseer.learn_window(learned, key, overseer.Raise("ok (win 2/3)", 1, 3), named=True))
+        self.assertEqual(learned, {key: (1, 3)})
+        self.assertFalse(overseer.learn_window(learned, key, overseer.Raise("ok (win 1/3)", 0, 3), named=False))
+        self.assertEqual(learned, {key: (1, 3)})  # the helper's own pick does not overwrite it
+        self.assertTrue(overseer.learn_window(learned, key, overseer.Raise("ok (win 2/4)", 1, 4), named=False))
+        self.assertEqual(learned, {})  # a window opened: the numbers moved
+        self.assertFalse(overseer.learn_window(learned, None, overseer.Raise("ok", 0, 3), named=True))
 
     def test_the_terminal_process_is_the_first_ancestor_with_another_tty(self):
         table = {100: (1, 5, 0, b"hermes", b""),  # the session, on /dev/pts/5
@@ -808,21 +921,6 @@ class WindowChoice(unittest.TestCase):
         with mock.patch.object(overseer, "procs", lambda: table), \
                 mock.patch.object(overseer, "ancestors", lambda pid: [100, 101, 102, 1]):
             self.assertEqual(overseer.window_pid(100), 102)
-
-    def test_one_process_table_serves_the_whole_board(self):
-        # window_pid() scans /proc when it has no table to read: a click on ten sessions used to scan it
-        # eleven times. The click reads one table and hands it to every call.
-        rows = [self.row(pid, 1000.0 * pid) for pid in (10, 11, 12, 13)]
-        seen = []
-
-        def table():
-            seen.append(1)
-            return {}
-
-        with mock.patch.object(overseer, "proc_table", table), \
-                mock.patch.object(overseer, "procs", lambda: seen.append("procs") or {}):
-            overseer.window_guess(rows, rows[0], overseer.proc_table())
-        self.assertEqual(len(seen), 1)  # one scan, handed to every window_pid() call
 
     def test_a_click_asks_for_the_window_it_learned(self):
         self.assertEqual(overseer.next_ordinal((1, 4)), 1)  # learned: raised again, never cycled by itself
@@ -842,15 +940,16 @@ class WindowChoice(unittest.TestCase):
     def test_a_click_asks_for_the_window_it_was_given(self):
         seen = []
 
-        def focus_session(pid, window_ordinal=-1):
-            seen.append((pid, window_ordinal))
+        def focus_session(pid, window_ordinal=-1, probe=True):
+            seen.append((pid, window_ordinal, probe))
             return overseer.Raise("ok")
 
         r = self.row(10, 1000.0)
         r.focus_pid = 12  # a background session: its terminal is another process
         with mock.patch.object(overseer, "focus_session", focus_session):
             self.assertEqual(overseer.focus_row(r, 1).status, "ok")
-        self.assertEqual(seen, [(12, 1)])
+            overseer.focus_row(r, 2, probe=False)  # named in the menu: not asked of the terminal again
+        self.assertEqual(seen, [(12, 1, True), (12, 2, False)])
 
     def test_the_window_named_by_the_gui_survives_the_kitty_check(self):
         # focus_kitty() answers four values even when the session is not in kitty: they used to
@@ -938,6 +1037,250 @@ class RepeatClick(unittest.TestCase):
         self.assertFalse(overseer.repeat_click(self.seen, "other row", now=10.1))
 
 
+class WindowProbe(unittest.TestCase):
+    """The window of a multi-window terminal is asked of the terminal: its tab's title is marked, and the
+    window bearing the mark is the one. A real pty stands for the tab; a fake list of windows for GNOME."""
+
+    def setUp(self):
+        self.master, slave = os.openpty()
+        self.addCleanup(os.close, self.master)
+        self.addCleanup(os.close, slave)
+        self.tty = os.ttyname(slave)
+        os.set_blocking(self.master, False)
+
+    def written(self):
+        out = b""
+        while True:
+            try:
+                out += os.read(self.master, 4096)
+            except BlockingIOError:
+                return out
+
+    def windows(self, shown_in):
+        """Three windows; the one numbered `shown_in` takes whatever title the pty set last."""
+        titles = ["one", "two", "three"]
+
+        def listed(_owner):
+            seen = re.findall(rb"\033\]2;([^\007]*)\007", self.written())
+            if seen and shown_in is not None:
+                titles[shown_in] = seen[-1].decode()
+            return len(titles), list(titles)
+        return listed
+
+    class Tabs:
+        """A tab bar on the accessibility bus: tab names, the one selected."""
+
+        def __init__(self, names, selected):
+            self.names, self.selected = names, selected
+
+        def get_child_count(self):
+            return len(self.names)
+
+        def get_child_at_index(self, k):
+            return mock.Mock(get_name=lambda: self.names[k])
+
+        def is_child_selected(self, k):
+            return k == self.selected
+
+        def select_child(self, k):
+            self.selected = k
+            return True
+
+    def test_the_tab_bearing_the_mark_is_selected(self):
+        bar = self.Tabs(["python3 overseer.py", "~/w", "overseer-1-2"], selected=0)
+        self.assertTrue(overseer.select_marked_tab(50, "overseer-1-2", tab_lists=lambda p: [bar]))
+        self.assertEqual(bar.selected, 2)
+        self.assertFalse(overseer.select_marked_tab(50, "overseer-1-2", tab_lists=lambda p: [bar]))  # in front
+        self.assertFalse(overseer.select_marked_tab(50, "overseer-9-9", tab_lists=lambda p: [bar]))  # none
+        self.assertFalse(overseer.select_marked_tab(50, "x", tab_lists=lambda p: []))  # no AT-SPI
+
+    def test_the_window_bearing_the_mark_is_the_one(self):
+        self.assertEqual(overseer.probe_window(50, self.tty, windows=self.windows(2)), (2, 3))
+
+    def test_the_title_is_saved_first_and_restored_after(self):
+        seen = []
+
+        def listed(owner):
+            out = self.written()
+            seen.append(out)
+            mark = re.search(rb"\033\]2;([^\007]*)\007", out)
+            return 2, ["a", mark.group(1).decode() if mark else "b"]
+        overseer.probe_window(50, self.tty, windows=listed)
+        sent = b"".join(seen) + self.written()
+        self.assertTrue(sent.startswith(overseer.TITLE_PUSH))  # saved before the mark is written
+        self.assertTrue(sent.endswith(overseer.TITLE_POP))  # and given back once found
+
+    def test_a_tab_nobody_finds_falls_back(self):
+        """Nothing bears the mark, and no tab could be selected: the click uses what it learned."""
+        with mock.patch.object(overseer, "select_marked_tab", lambda owner, mark: False):
+            self.assertIsNone(overseer.probe_window(50, self.tty, timeout=0.2, windows=self.windows(None)))
+        self.assertTrue(self.written().endswith(overseer.TITLE_POP))  # the title is restored all the same
+
+    def test_x11_finds_the_window_by_its_title(self):
+        """xdotool lists the windows bearing the mark; only one of the terminal's own counts."""
+        written = []
+
+        def search(cmd, **_k):
+            if cmd[:3] == ["xdotool", "search", "--name"]:
+                written.append(self.written())
+                return mock.Mock(stdout="999\n" + ("12\n" if cmd[3].encode() in written[-1] else ""))
+            raise AssertionError(cmd)
+        with mock.patch.object(overseer, "x_windows", lambda pid: ["11", "12"]), \
+                mock.patch.object(overseer.subprocess, "run", search):
+            self.assertEqual(overseer.probe_x_window(50, self.tty), "12")  # 999 is another app's window
+        self.assertTrue(self.written().endswith(overseer.TITLE_POP))
+        with mock.patch.object(overseer, "x_windows", lambda pid: []):
+            self.assertIsNone(overseer.probe_x_window(50, self.tty))  # no X window: nothing to ask
+
+    def test_one_window_is_probed_for_its_tab(self):
+        """One window can hold the session's tab behind another: it is probed all the same."""
+        listed = self.windows(0)
+        with mock.patch.object(overseer, "select_marked_tab", lambda owner, mark: False):
+            self.assertEqual(overseer.probe_window(50, self.tty, windows=lambda o: listed(o)[:1] and
+                                                   (1, listed(o)[1][:1])), (0, 1))
+
+    def test_no_window_listed_needs_no_probe(self):
+        self.assertIsNone(overseer.probe_window(50, self.tty, windows=lambda o: None))
+        self.assertIsNone(overseer.probe_window(50, self.tty, windows=lambda o: (0, [])))
+        self.assertEqual(self.written(), b"")  # nothing written to the tab
+
+    def test_a_background_tab_is_brought_forward(self):
+        """Its window shows another tab's title until the tab is selected; then the window bears it."""
+        selected, titles = [], ["one", "two"]
+
+        def listed(_owner):
+            seen = re.findall(rb"\033\]2;([^\007]*)\007", self.written())
+            if seen:
+                self.mark = seen[-1].decode()
+            if selected:
+                titles[1] = self.mark
+            return 2, list(titles)
+
+        def select(owner, mark):
+            selected.append((owner, mark))
+            return True
+        with mock.patch.object(overseer, "select_marked_tab", select):
+            self.assertEqual(overseer.probe_window(50, self.tty, windows=listed), (1, 2))
+        self.assertEqual(selected, [(50, self.mark)])  # once
+
+    def test_the_probed_window_wins_over_what_was_learned(self):
+        asked = []  # the tmux client 70 shows the session; the GUI learned the first window (0)
+        with mock.patch.object(overseer, "terminal_of", lambda pid, o: overseer.Found(70, ordinal=o)), \
+                mock.patch.object(overseer, "wayland", lambda: True), \
+                mock.patch.object(overseer, "tty_of", lambda pid: "/dev/pts/9"), \
+                mock.patch.object(overseer, "window_pid", lambda pid: 50), \
+                mock.patch.object(overseer, "probes_titles", lambda owner: True), \
+                mock.patch.object(overseer, "probe_window", lambda owner, tty: (2, 3)), \
+                mock.patch.object(overseer, "terminal_without_tabs", lambda pid: True), \
+                mock.patch.object(overseer, "raise_window",
+                                  lambda pid, hint, o: asked.append(o) or overseer.Raise("ok (win 3/3)", o, 3)):
+            raised = overseer.focus_session(80, 0)
+            self.assertEqual((asked, raised.status), ([2], "ok (win 3/3)"))  # the tab is in front: no "no tab"
+            overseer.focus_session(80, 1, probe=False)  # named in the menu: the user's word stands
+            self.assertEqual(asked, [2, 1])
+
+
+    def probed(self, x11=False, vte=True, xid=None):
+        """(windows asked of raise_window, owners probed, X ids activated) for one click."""
+        asked, probed, activated = [], [], []
+        with mock.patch.object(overseer, "terminal_of", lambda pid, o: overseer.Found(70, ordinal=o)), \
+                mock.patch.object(overseer, "wayland", lambda: not x11), \
+                mock.patch.object(overseer, "tty_of", lambda pid: "/dev/pts/9"), \
+                mock.patch.object(overseer, "window_pid", lambda pid: 50), \
+                mock.patch.object(overseer, "probes_titles", lambda owner: vte), \
+                mock.patch.object(overseer, "probe_window", lambda owner, tty: probed.append(owner) or (2, 3)), \
+                mock.patch.object(overseer, "probe_x_window", lambda owner, tty: probed.append(owner) or xid), \
+                mock.patch.object(overseer.subprocess, "run", lambda cmd, **k: activated.append(cmd[-1])), \
+                mock.patch.object(overseer, "terminal_without_tabs", lambda pid: False), \
+                mock.patch.object(overseer, "raise_window",
+                                  lambda pid, hint, o: asked.append(o) or overseer.Raise("ok (app window)")):
+            self.status = overseer.focus_session(80, 1).status
+        return asked, probed, activated
+
+    def test_x11_raises_the_window_bearing_the_mark_by_its_id(self):
+        """X11 used to raise the first window of gnome-terminal-server, whichever held the session."""
+        self.assertEqual(self.probed(x11=True, xid="4242"), ([], [50], ["4242"]))
+        self.assertEqual(self.status, "ok (app window)")
+
+    def test_x11_without_an_answer_raises_as_before(self):
+        self.assertEqual(self.probed(x11=True, xid=None), ([1], [50], []))
+
+    def test_a_terminal_without_a_title_stack_is_not_probed(self):
+        """It could not restore the title: the mark would stay. The window learned is raised instead."""
+        self.assertEqual(self.probed(vte=False), ([1], [], []))
+        self.assertEqual(self.probed(x11=True, vte=False, xid="4242"), ([1], [], []))
+        self.assertEqual(self.probed(), ([2], [50], []))
+
+    def test_only_vte_terminals_are_probed(self):
+        with mock.patch("builtins.open", mock.mock_open(read_data="gnome-terminal-\n")):
+            self.assertTrue(overseer.probes_titles(50))
+        with mock.patch("builtins.open", mock.mock_open(read_data="wezterm-gui\n")):
+            self.assertFalse(overseer.probes_titles(50))
+        self.assertFalse(overseer.probes_titles(2 ** 22 + 1))  # gone
+
+
+class EditorWindows(unittest.TestCase):
+    """A session in the terminal of VS Code: every window belongs to one process, and the window title
+    names the folder it opened, never the terminal's title."""
+
+    TITLES: ClassVar[list] = ["Welcome - SaintCastBot - Visual Studio Code",
+                              "main.py - overseer - Visual Studio Code", "README.md — Hermes — Cursor"]
+
+    def test_the_window_of_the_session_s_folder(self):
+        self.assertEqual(overseer.folder_window(self.TITLES, "/mnt/data/Hermes/overseer/tests"), 1)
+        self.assertEqual(overseer.folder_window(self.TITLES, "/mnt/data/Hermes/SaintCastBot"), 0)
+        self.assertEqual(overseer.folder_window(self.TITLES, "/mnt/data/Hermes/other"), 2)  # a parent folder
+
+    def test_no_window_told_apart_is_no_answer(self):
+        self.assertIsNone(overseer.folder_window(self.TITLES, "/elsewhere"))
+        twice = ["a - proj - Visual Studio Code", "b - proj - Visual Studio Code"]
+        self.assertIsNone(overseer.folder_window(twice, "/w/proj"))  # one folder, two windows
+        self.assertIsNone(overseer.folder_window(["Visual Studio Code"], "/w/proj"))
+
+    def chain_env(self, term=b"vscode"):
+        return (mock.patch.object(overseer, "environ", lambda pid: {b"TERM_PROGRAM": term}),
+                mock.patch.object(overseer.os, "readlink", lambda path: "/w/overseer"))
+
+    def test_wayland_raises_the_folder_s_window_of_the_main_process(self):
+        e, r = self.chain_env()
+        asked = []
+        with e, r, mock.patch.object(overseer, "wayland", lambda: True), \
+                mock.patch.object(overseer, "list_windows",
+                                  lambda p: (2, ["x - SaintCastBot - Visual Studio Code",
+                                                 "y - overseer - Visual Studio Code"]) if p == 3 else (0, [])), \
+                mock.patch.object(overseer, "activate_by_pid", lambda p, h, o: asked.append((p, o)) or (True, o, 2)):
+            raised = overseer.editor_window(1, [1, 2, 3])  # session, terminal helper, main process
+        self.assertEqual((asked, raised.status), ([(3, 1)], "ok (win 2/2)"))
+
+    def test_x11_raises_the_folder_s_window_by_its_id(self):
+        e, r = self.chain_env()
+        names = {"11": "x - SaintCastBot - Visual Studio Code", "12": "y - overseer - Visual Studio Code"}
+        ran = []
+
+        def run(cmd, **_k):
+            ran.append(cmd)
+            return mock.Mock(stdout=names.get(cmd[-1], ""))
+        with e, r, mock.patch.object(overseer, "wayland", lambda: False), \
+                mock.patch.object(overseer, "x_windows", lambda p: ["11", "12"] if p == 3 else []), \
+                mock.patch.object(overseer.subprocess, "run", run):
+            raised = overseer.editor_window(1, [1, 2, 3])
+        self.assertEqual(raised.status, "ok (app window)")
+        self.assertEqual(ran[-1], ["xdotool", "windowactivate", "12"])
+
+    def test_not_an_editor_is_left_to_the_others(self):
+        e, r = self.chain_env(term=b"tmux")
+        with e, r:
+            self.assertIsNone(overseer.editor_window(1, [1, 2, 3]))
+
+    def test_the_menu_lists_the_windows_of_the_main_process(self):
+        """VS Code's terminals run under a helper `code`, which owns no window: the main `code` does."""
+        table = {10: (20, 5, 0, "zsh", b""), 20: (30, 0, 0, "code", b""), 30: (40, 0, 0, "code", b""),
+                 40: (1, 0, 0, "gnome-shell", b""), 1: (0, 0, 0, "systemd", b"")}
+        with mock.patch.object(overseer, "shown_by", lambda pid: pid), \
+                mock.patch.object(overseer, "ancestors", lambda pid: [10, 20, 30, 40]):
+            self.assertEqual(overseer.tab_of(10, table), (30, 10))
+
+
 class WindowMemory(unittest.TestCase):
     """The window of a multi-window terminal that holds a session, learned once and kept on disk.
 
@@ -952,16 +1295,16 @@ class WindowMemory(unittest.TestCase):
         self.old = overseer.STATE
         self.addCleanup(setattr, overseer, "STATE", self.old)
         overseer.STATE = os.path.join(self.tmp.name, "state.json")
-        self.key = ("hermes", 4242, 1_000_000.0)
+        self.key = ("tab", 4242, 1_000_000.0)
 
     def alive(self, pid):
-        return (0, 0, 0, b"hermes", b"") if pid == 4242 else None
+        return 1_000_000.0 if pid == 4242 else None
 
     def test_a_named_window_is_remembered_across_a_restart(self):
         learned = {}
         self.assertTrue(overseer.remember_window(learned, self.key, 2, 4))
         overseer.save_windows(learned)
-        with mock.patch.object(overseer, "proc_stat", self.alive):
+        with mock.patch.object(overseer, "proc_start_epoch", self.alive):
             self.assertEqual(overseer.load_windows(), {self.key: (2, 4)})
 
     def test_the_same_window_is_not_rewritten(self):
@@ -981,8 +1324,10 @@ class WindowMemory(unittest.TestCase):
         self.assertFalse(overseer.remember_window(learned, self.key, 0, 1))
 
     def test_the_memory_of_a_finished_session_is_dropped(self):
-        overseer.save_windows({self.key: (2, 4), ("hermes", 9999, 5.0): (1, 3)})
-        with mock.patch.object(overseer, "proc_stat", self.alive):
+        overseer.save_windows({self.key: (2, 4), ("tab", 9999, 5.0): (1, 3),  # that tab closed
+                               ("tab", 4242, 7.0): (1, 3),  # its pid went to another process
+                               ("hermes", 4242, 1_000_000.0): (1, 3)})  # learned per session: dropped
+        with mock.patch.object(overseer, "proc_start_epoch", self.alive):
             self.assertEqual(overseer.load_windows(), {self.key: (2, 4)})
 
     def test_an_unreadable_memory_does_not_stop_the_board(self):

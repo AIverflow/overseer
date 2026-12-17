@@ -1,7 +1,15 @@
 {
-  "uuid": "overseer-focus@theo",
+  "uuid": "overseer-focus@aiverflow.github.io",
   "name": "Overseer Focus",
   "description": "Lets Overseer raise the window of a session by its pid. On Wayland a normal application cannot raise another application's window; this extension does it from inside the Shell.",
-  "shell-version": ["46"],
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
   "version": 2
 }

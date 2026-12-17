@@ -8,10 +8,10 @@ A small always-on-top window that lists your running AI coding sessions (Claude 
 
 ## Install
 
-Linux only, with a desktop (GTK 3). Tested on Ubuntu with X11 and with GNOME 46 on Wayland.
+Linux only, with a desktop (GTK 3). Tested on Ubuntu with X11 and with GNOME 46 on Wayland. The GNOME extension declares GNOME 45 to 51: it uses only the window list and window activation, which have not changed across them, but only 46 was tried. Below 45 it cannot load (its imports need 45).
 
 ```bash
-sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 xdotool x11-utils libglib2.0-bin xdg-utils libnotify-bin git
+sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-atspi-2.0 xdotool x11-utils libglib2.0-bin xdg-utils libnotify-bin git
 git clone https://github.com/AIverflow/overseer.git
 cd overseer
 python3 overseer.py
@@ -27,14 +27,21 @@ Two things that work on X11 do not work on Wayland, and Overseer handles both:
 - **Click to focus.** Wayland gives an application no way to raise another application's window. On GNOME, install the small extension in `gnome-extension/`: it receives the click over the session bus and raises the window from inside the Shell.
 
 ```bash
-cp -r gnome-extension ~/.local/share/gnome-shell/extensions/overseer-focus@theo
-gsettings set org.gnome.shell enabled-extensions "$(gsettings get org.gnome.shell enabled-extensions | sed "s/]$/, 'overseer-focus@theo']/")"
-# then log out and back in (a Shell extension cannot be loaded in a running Wayland session)
+cp -r gnome-extension ~/.local/share/gnome-shell/extensions/overseer-focus@aiverflow.github.io
+# log out and back in (a Shell extension cannot be loaded in a running Wayland session), then:
+gnome-extensions enable overseer-focus@aiverflow.github.io
 ```
 
-Without the extension the board still works; a click on a session that runs in a native Wayland window says what to install. The extension answers on `io.github.aiverflow.OverseerFocus` and, for a board installed before that name, on `org.overseer.Focus`. Only processes of your own session user can reach the session bus, and those can raise their own windows anyway. Windows that run on XWayland (VS Code, Electron apps, xterm) are raised with `xdotool` and need nothing more. On KDE the click needs `kdotool`; on sway `swaymsg` and on Hyprland `hyprctl`, both already installed.
+Without the extension the board still works; a click on a session that runs in a native Wayland window says what to install. The extension answers on `io.github.aiverflow.OverseerFocus` and, for a board installed before that name, on `org.overseer.Focus`. Only processes of your own session user can reach the session bus, and those can raise their own windows anyway. Windows that run on XWayland (xterm, older Electron apps) are raised with `xdotool` and need nothing more; native Wayland windows (GNOME Terminal, recent VS Code and Electron apps) go through the extension. On KDE the click needs `kdotool`; on sway `swaymsg` and on Hyprland `hyprctl`, both already installed.
 
-When one process owns several windows — every GNOME Terminal window, and all the OS windows of a single-instance kitty — a pid alone does not say which window to raise. The extension therefore takes a window number as well: kitty numbers its OS windows in creation order and Overseer passes the one holding the tab. When nothing names the window (GNOME Terminal), Overseer remembers the window it found for that session and raises that same one on every click, so a click never wanders off to another window; the title bar says which one came up (`ok (win 2/2)`, `win 2/2, no tab`). The first click guesses from the order the sessions started, the oldest one sitting in the first window of its process; if the guess is wrong, right-click the row and pick **Next window of this terminal** until it appears, or name it directly in **Window of this terminal ▸ window N/M** (the extension lists the windows they own, so the menu is there before the first click). The board keeps that window for the session in `state.json` (next to the config), so a restart does not have to learn it again; a window opened or closed renumbers them, and the memory is then dropped rather than raising a stranger. The memory lives in the board, not in the Shell: a click on the board gives the board the focus, so from inside the extension the focused window is never one of the process's own and it could only re-raise the window it raised last.
+When one process owns several windows — every GNOME Terminal window, every VS Code window, and all the OS windows of a single-instance kitty — a pid alone does not say which window to raise. Overseer finds it this way:
+
+- **kitty** numbers its OS windows in creation order and says which one holds the tab: Overseer passes that number on.
+- **GNOME Terminal** says nothing, so Overseer asks the terminal itself: it saves the title of the session's tab on the terminal's title stack, writes a unique mark in its place, raises the one window whose title bears the mark, and restores the title — you see nothing. A window carries the title of the tab it shows, so this finds the window of a session in the front tab of its window. A tab behind another one lends its window no title, but its own tab label carries the mark: Overseer selects that tab through the accessibility bus (AT-SPI, on in every GNOME session), as a click on it would, and the window then bears the mark. So a click switches GNOME Terminal to the right tab, and raises the right window, with no tmux needed. It works on Wayland (through the extension) and on X11 (through `xdotool`). Only terminals built on VTE, which keep a title stack, are marked; GNOME Terminal is the one tested.
+- **VS Code** (and its forks) titles each window after the folder it opened: the window naming the session's folder, or its closest parent, is raised.
+- **Anything else, or a tab neither the title nor the accessibility bus could find**: Overseer raises the window you named by right-clicking the row, **Window of this terminal ▸ window N/M** (or **Next window of this terminal**). The choice is kept per terminal tab, so every pane of one tmux session follows it, in `state.json` (next to the config), so a restart does not have to learn it again; a window opened or closed renumbers them, and the memory is then dropped rather than raising a stranger. Before anything is named, the click guesses from the order the tabs were opened.
+
+The title bar says which window came up: `ok (win 2/3)`, or `win 2/3, no tab` when the window came up but its tab could not be switched.
 
 ### kitty
 
@@ -67,14 +74,14 @@ Overseer can only select the tab or pane of a terminal that publishes a way to m
 | kitty | selects the right tab, then raises the window | remote control on (see [kitty](#kitty) above) |
 | herdr | selects the right pane | nothing |
 | Konsole | selects the right tab, then raises the window | `gdbus` |
-| GNOME Terminal | raises the window only, never the tab | run tmux inside it and the click lands on the pane |
+| GNOME Terminal | selects the right tab (found by a mark in its title, selected through the accessibility bus) and raises its window | `gir1.2-atspi-2.0`, already on an Ubuntu desktop; tmux inside it also selects the pane |
 | Any other terminal | raises the window only | a PR, see below |
 
 This is the deliberate boundary of the project: **GNOME Terminal + tmux + kitty** are what we run and test. Everything else raises the window, which is still useful, and never claims more than it did — the title bar says `window only, no tab` when the tab was not switched.
 
 ### Adding your terminal (PRs welcome)
 
-A terminal can be supported when it exposes two things: a variable in the session's environment that names its tab or pane (read from `/proc/<pid>/environ`), and a command or D-Bus call that selects that tab in the running instance. kitty has both (`KITTY_WINDOW_ID` + `kitty @ focus-window`); GNOME Terminal has neither, which is why it cannot be supported.
+A terminal can be supported when it exposes two things: a variable in the session's environment that names its tab or pane (read from `/proc/<pid>/environ`), and a command or D-Bus call that selects that tab in the running instance. kitty has both (`KITTY_WINDOW_ID` + `kitty @ focus-window`); GNOME Terminal has neither, and is reached another way: its tab is found by a mark in its title and selected through the accessibility bus (see [Wayland](#wayland)).
 
 To add one, in `overseer.py`:
 
@@ -227,7 +234,8 @@ Config folders follow each tool's own variable when it is set in the environment
 |---|---|
 | Not Linux | does not run (reads `/proc`) |
 | Konsole, kitty, tmux, herdr | a click selects the right tab or pane and raises the window (see [Terminals](#terminals-what-a-click-can-select)) |
-| GNOME Terminal and every other terminal | a click raises the terminal window, not the right tab: GNOME Terminal keeps every tab inside one window and exposes no page number, so nothing outside it can tell which tab holds a session. Put tmux inside it, or see [Adding your terminal](#adding-your-terminal-prs-welcome). Tools that do expose it (zellij's `focus-pane-id`, WezTerm's `activate-pane`) are not wired yet: a PR is welcome |
+| GNOME Terminal | a click selects the right tab and raises its window, through a mark in the tab's title and the accessibility bus. Without the accessibility bus, a tab behind another one is not switched, and its window is the one you named (see [Wayland](#wayland)) |
+| Every other terminal | a click raises the terminal window, not the right tab. Put tmux inside it, or see [Adding your terminal](#adding-your-terminal-prs-welcome). Tools that do expose it (zellij's `focus-pane-id`, WezTerm's `activate-pane`) are not wired yet: a PR is welcome |
 | Desktop apps | a click opens the right session in Claude, ChatGPT (Codex) and Hermes desktop; any other app only raises its window (see [Desktop apps](#desktop-apps-what-a-click-opens)) |
 | Wayland | the board runs on XWayland to stay on top; a click raises a window through the GNOME extension (see Wayland above), `kdotool`, `swaymsg` or `hyprctl`; without one of them it says so. A Wayland session with no XWayland cannot stay above other windows |
 | Sessions inside Docker or another container | ignored |
