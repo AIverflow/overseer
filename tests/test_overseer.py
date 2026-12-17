@@ -221,12 +221,14 @@ class HermesAssign(unittest.TestCase):
 class OpenUrl(unittest.TestCase):
     def test_app_relaunch(self):
         """An app with no link handler gets the link through a second launch of its own binary and flags."""
-        app = subprocess.Popen(["sleep", "60", "--flag"])
+        # sleep would reject --flag and exit before the test reads its /proc; python keeps the flag as argv
+        app = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "--flag"])
         try:
             with mock.patch.object(overseer.subprocess, "run") as run:
                 self.assertEqual(overseer.open_url("hermes://open/s1", app.pid), "ok (opened in app)")
             self.assertEqual(run.call_args[0][0],
-                             [os.readlink(f"/proc/{app.pid}/exe"), "60", "--flag", "hermes://open/s1"])
+                             [os.readlink(f"/proc/{app.pid}/exe"), "-c", "import time; time.sleep(60)", "--flag",
+                              "hermes://open/s1"])
         finally:
             app.kill()
             app.wait()
@@ -1683,6 +1685,195 @@ class ScaleCss(unittest.TestCase):
         self.assertEqual(overseer.clamp_zoom(0.1), 0.7)
         self.assertEqual(overseer.clamp_zoom(1.1000001), 1.1)
         self.assertEqual(overseer.clamp_zoom("junk"), 1.0)
+
+
+class Antigravity(unittest.TestCase):
+    """agy CLI and Antigravity desktop rows, read from fake conversation_summaries databases."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        old = overseer.ANTIGRAVITY
+        overseer.ANTIGRAVITY = self.tmp.name
+        self.addCleanup(setattr, overseer, "ANTIGRAVITY", old)
+        self.cli_db = os.path.join(self.tmp.name, "antigravity-cli", "conversation_summaries.db")
+        self.gui_db = os.path.join(self.tmp.name, "antigravity", "conversation_summaries.db")
+        self.t = time.time()
+
+    @staticmethod
+    def stamp(epoch):
+        """The summaries' timestamp format: ISO with nanoseconds and an offset."""
+        return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f") + "123+00:00"
+
+    def db(self, path, rows):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        con = sqlite3.connect(path)
+        con.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, preview TEXT, "
+                    "workspace_uris TEXT, status TEXT, not_fully_idle INTEGER, step_count INTEGER, "
+                    "last_modified_time TEXT, app_data_dir TEXT)")
+        for r in rows:
+            con.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", r)
+        con.commit()
+        con.close()
+
+    def conversation(self, cid, title="chat", preview="", folder="/w", folder_uris=None, status="CASCADE_RUN_STATUS_IDLE",
+                     not_idle=0, steps=2, modified=None, app="antigravity-cli"):
+        uris = folder_uris if folder_uris is not None else json.dumps([f"file://{folder}"])
+        return (cid, title, preview, uris, status, not_idle, steps, self.stamp(self.t if modified is None else modified), app)
+
+    def test_agy_when_reads_nanoseconds(self):
+        self.assertEqual(overseer.agy_when("2026-12-17 23:28:49.462160832+00:00"),
+                         datetime(2026, 12, 17, 23, 28, 49, 462160, tzinfo=timezone.utc).timestamp())
+        self.assertIsNone(overseer.agy_when("not a date"))
+        self.assertIsNone(overseer.agy_when(None))
+
+    def test_cli_row_follows_the_presence_lock(self):
+        self.db(self.cli_db, [self.conversation("c1", title="Fix the bug", folder="/home/theo/proj"),
+                              self.conversation("c2", title="Other")])
+        procs = {42: (1, 34816, 0, b"agy", b"/home/theo/.local/bin/agy\0")}
+        with mock.patch.object(overseer, "procs", return_value=procs), \
+                mock.patch.object(overseer, "same_ns", return_value=True), \
+                mock.patch.object(overseer, "agy_locks", return_value=["c1"]):
+            rows = overseer.agy_rows()
+        self.assertEqual([(r.kind, r.name, r.cwd, r.pid, r.busy) for r in rows],
+                         [("antigravity", "Fix the bug", "/home/theo/proj", 42, False)])
+        self.assertAlmostEqual(rows[0].since, self.t, delta=1)
+
+    def test_cli_busy_while_running_or_not_fully_idle(self):
+        self.db(self.cli_db, [self.conversation("c1", status="CASCADE_RUN_STATUS_RUNNING"),
+                              self.conversation("c2", status="CASCADE_RUN_STATUS_IDLE", not_idle=1),
+                              self.conversation("c3", status="CASCADE_RUN_STATUS_IDLE")])
+        procs = {42: (1, 34816, 0, b"agy", b"agy\0")}
+        for cid, busy in (("c1", True), ("c2", True), ("c3", False)):
+            with mock.patch.object(overseer, "procs", return_value=procs), \
+                    mock.patch.object(overseer, "same_ns", return_value=True), \
+                    mock.patch.object(overseer, "agy_locks", return_value=[cid]):
+                self.assertEqual([r.busy for r in overseer.agy_rows()], [busy], cid)
+
+    def test_cli_ignores_a_process_without_a_lock(self):
+        self.db(self.cli_db, [self.conversation("c1")])
+        procs = {42: (1, 34816, 0, b"agy", b"agy\0"), 43: (1, 34816, 0, b"agy", b"agy\0 agentview\0")}
+        with mock.patch.object(overseer, "procs", return_value=procs), \
+                mock.patch.object(overseer, "same_ns", return_value=True), \
+                mock.patch.object(overseer, "agy_locks", side_effect=lambda pid: [] if pid == 43 else ["c1"]):
+            self.assertEqual([r.pid for r in overseer.agy_rows()], [42])
+
+    def test_cli_title_falls_back_to_preview_then_new_chat(self):
+        self.db(self.cli_db, [self.conversation("c1", title="", preview="Read my html file", folder_uris=""),
+                              self.conversation("c2", title="", preview="")])
+        procs = {42: (1, 34816, 0, b"agy", b"agy\0")}
+        for cid, name, cwd in (("c1", "Read my html file", ""), ("c2", "new chat", "/w")):
+            with mock.patch.object(overseer, "procs", return_value=procs), \
+                    mock.patch.object(overseer, "same_ns", return_value=True), \
+                    mock.patch.object(overseer, "agy_locks", return_value=[cid]):
+                rows = overseer.agy_rows()
+            self.assertEqual([(r.name, r.cwd) for r in rows], [(name, cwd)], cid)
+
+    def test_locks_are_the_cli_presence_files(self):
+        with mock.patch.object(overseer.os, "listdir", return_value=["0", "3", "4"]), \
+                mock.patch.object(overseer.os, "readlink", side_effect=[
+                    "/dev/pts/11", "/home/theo/.gemini/antigravity-cli/presence/c1.lock",
+                    "/home/theo/.gemini/antigravity-cli/log/cli.log"]):
+            self.assertEqual(overseer.agy_locks(42), ["c1"])
+
+    def test_desktop_rows_keep_gui_conversations_touched_since_the_app_started(self):
+        self.db(self.gui_db, [
+            self.conversation("fresh", title="Pricing table", folder="/home/theo/pricing", status="CASCADE_RUN_STATUS_RUNNING",
+                              app="antigravity", modified=self.t),
+            self.conversation("old", title="Old chat", app="antigravity", modified=self.t - 600),
+            self.conversation("mirror", title="CLI chat", app="antigravity-cli", modified=self.t),
+        ])
+        with mock.patch.object(overseer, "electron_app", return_value=77), \
+                mock.patch.object(overseer, "proc_start_epoch", return_value=self.t - 30):
+            rows = overseer.agy_desktop_rows()
+        self.assertEqual([(r.kind, r.name, r.cwd, r.pid, r.busy) for r in rows],
+                         [("antigravity-desktop", "Pricing table", "/home/theo/pricing", 77, True)])
+
+    def test_desktop_rows_need_the_app(self):
+        self.db(self.gui_db, [self.conversation("fresh", app="antigravity", modified=self.t)])
+        with mock.patch.object(overseer, "electron_app", return_value=None):
+            self.assertEqual(overseer.agy_desktop_rows(), [])
+
+    def test_workspace_folder_is_decoded(self):
+        self.assertEqual(overseer.agy_workspace('["file:///home/theo/My%20Proj"]'), "/home/theo/My Proj")
+        self.assertEqual(overseer.agy_workspace(""), "")
+        self.assertEqual(overseer.agy_workspace("junk"), "")
+
+    @staticmethod
+    def varint(n):
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    def pb(self, field, payload):
+        if isinstance(payload, int):
+            return self.varint(field << 3) + self.varint(payload)
+        return self.varint((field << 3) | 2) + self.varint(len(payload)) + payload
+
+    def conv_db(self, folder, cid, model=b"gemini-4-hydrogen", ctx=15414, window=512000, start=None, prompts=2):
+        """A conversation db: gen_metadata {1: {19: model, 9: {10: {1: ctx, 4: window}}}} and steps whose
+        step 0 carries the start Timestamp (1: {1: sec, 2: nanos}); every prompt is a step_type 14 row."""
+        path = os.path.join(self.tmp.name, folder, "conversations", f"{cid}.db")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        start = self.t - 60 if start is None else start
+        sec = int(start)
+        nanos = int((start - sec) * 1e9)
+        stamp = self.pb(1, self.pb(1, sec) + self.pb(2, nanos))
+        gen = self.pb(1, self.pb(19, model) + self.pb(9, self.pb(10, self.pb(1, ctx) + self.pb(4, window))))
+        con = sqlite3.connect(path)
+        con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB)")
+        con.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")
+        for i in range(prompts):
+            con.execute("INSERT INTO steps VALUES (?, 14, ?)", (i * 2, stamp if i == 0 else self.pb(1, self.pb(1, sec + i))))
+            con.execute("INSERT INTO steps VALUES (?, 15, ?)", (i * 2 + 1, stamp))
+        con.execute("INSERT INTO gen_metadata VALUES (0, ?)", (gen,))
+        con.commit()
+        con.close()
+        return path
+
+    def test_details_come_from_the_conversation_db(self):
+        self.db(self.cli_db, [self.conversation("c1", title="Fix the bug", folder="/home/theo/proj")])
+        self.conv_db("antigravity-cli", "c1", start=self.t - 90, prompts=3)
+        procs = {42: (1, 34816, 0, b"agy", b"agy\0")}
+        with mock.patch.object(overseer, "procs", return_value=procs), \
+                mock.patch.object(overseer, "same_ns", return_value=True), \
+                mock.patch.object(overseer, "agy_locks", return_value=["c1"]):
+            rows = overseer.agy_rows()
+        r = rows[0]
+        self.assertEqual((r.model, r.ctx, r.window, r.turns, r.provider),
+                         ("gemini-4-hydrogen", 15414, 512000, 3, "google"))
+        self.assertAlmostEqual(r.started, self.t - 90, delta=0.01)
+
+    def test_details_survive_a_missing_conversation_db(self):
+        self.db(self.cli_db, [self.conversation("c1", title="Fix the bug")])
+        procs = {42: (1, 34816, 0, b"agy", b"agy\0")}
+        with mock.patch.object(overseer, "procs", return_value=procs), \
+                mock.patch.object(overseer, "same_ns", return_value=True), \
+                mock.patch.object(overseer, "agy_locks", return_value=["c1"]):
+            rows = overseer.agy_rows()
+        self.assertEqual((rows[0].model, rows[0].ctx, rows[0].window, rows[0].turns, rows[0].started),
+                         ("", None, None, None, None))
+
+    def test_desktop_row_carries_the_details(self):
+        self.db(self.gui_db, [self.conversation("g1", title="Pricing", app="antigravity", modified=self.t)])
+        self.conv_db("antigravity", "g1", model=b"gemini-3.7-flash", ctx=26957, window=256000, prompts=4)
+        with mock.patch.object(overseer, "electron_app", return_value=77), \
+                mock.patch.object(overseer, "proc_start_epoch", return_value=self.t - 30):
+            rows = overseer.agy_desktop_rows()
+        r = rows[0]
+        self.assertEqual((r.model, r.ctx, r.window, r.turns, r.provider),
+                         ("gemini-3.7-flash", 26957, 256000, 4, "google"))
+
+    def test_a_non_gemini_model_has_no_provider(self):
+        self.assertEqual(overseer.agy_usage(self.pb(1, self.pb(19, b"claude-opus-5") + self.pb(9, self.pb(10, self.pb(1, 5) + self.pb(4, 100))))),
+                         ("claude-opus-5", 5, 100))
+        self.assertEqual(overseer.agy_usage(b"\xff\xff\xff"), ("", None, None))
 
 if __name__ == "__main__":
     unittest.main()

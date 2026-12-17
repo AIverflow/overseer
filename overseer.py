@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Overseer: always-on-top list of live Claude + Hermes + Codex sessions (CLI and desktop apps).
+"""Overseer: always-on-top list of live AI coding sessions (Claude, Hermes, OpenCode, Codex, Antigravity — CLI and desktop apps).
 
 Row: top = name, busy share (last 30 min), session age, model; bottom = folder + git branch, turns,
 memory, context size, and a timeline of the context produced over 30 min.
@@ -37,6 +37,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 from datetime import datetime
 from xml.sax.saxutils import escape
 
@@ -58,6 +59,7 @@ CLAUDE_DIR = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or f"{HOME}/
 CODEX = os.path.expanduser(os.environ.get("CODEX_HOME") or f"{HOME}/.codex")
 HERMES_DIR = os.path.expanduser(os.environ.get("HERMES_HOME") or f"{HOME}/.hermes")
 OPENCODE_DIR = os.path.join(os.path.expanduser(os.environ.get("XDG_DATA_HOME") or f"{HOME}/.local/share"), "opencode")
+ANTIGRAVITY = os.path.expanduser(os.environ.get("ANTIGRAVITY_HOME") or f"{HOME}/.gemini")
 CLK = os.sysconf("SC_CLK_TCK")
 
 
@@ -1053,10 +1055,189 @@ def codex_rows():
     return rows
 
 
+# ---------------------------------------------------------------- Antigravity
+AGY_BUSY = ("CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY", "CASCADE_RUN_STATUS_CANCELING")
+AGY_LOCK = re.compile(r"/antigravity-cli/presence/([^/]+)\.lock$")
+
+
+def agy_when(text):
+    """Epoch of an Antigravity timestamp ('2026-12-17 23:28:49.462160832+00:00'), else None: Python 3.10's
+    fromisoformat wants at most 6 digits of fraction, and no Z."""
+    m = re.match(r"(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)(?:\.(\d+))?(.*)", text or "")
+    if not m:
+        return None
+    try:
+        frac = (m.group(2) or "")[:6].ljust(6, "0")
+        return datetime.fromisoformat(f"{m.group(1)}.{frac}{(m.group(3) or '+00:00').replace('Z', '+00:00')}").timestamp()
+    except ValueError:
+        return None
+
+
+def agy_workspace(uris):
+    """Folder of a summaries row's workspace_uris ('["file:///home/theo/x"]'), '' when none."""
+    try:
+        first = json.loads(uris or "[]")[0]
+        return urllib.parse.unquote(first[len("file://"):]) if first.startswith("file://") else ""
+    except (ValueError, TypeError, IndexError):
+        return ""
+
+
+def agy_conversations(db, where, args=()):
+    """(id, title, cwd, busy, since, app_data_dir) of the summaries matching SQL `where`; [] when the db is
+    missing. `title` falls back to the preview (a new conversation has no title yet)."""
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)
+        rows = con.execute(
+            "SELECT conversation_id, COALESCE(NULLIF(title, ''), NULLIF(preview, '')), workspace_uris, status, "
+            "not_fully_idle, last_modified_time, app_data_dir FROM conversation_summaries "
+            f"WHERE {where}", args).fetchall()
+        con.close()
+    except sqlite3.Error:
+        return []
+    out = []
+    for cid, title, uris, status, not_idle, modified, appdir in rows:
+        since = agy_when(modified)
+        if since is not None:
+            out.append((cid, title or "", agy_workspace(uris), status in AGY_BUSY or bool(not_idle), since, appdir))
+    return out
+
+
+def agy_name(title):
+    """(what a row shows for a conversation title): first line, 70 chars."""
+    first = (title.strip().splitlines() or [""])[0]
+    return (first[:70] + ("…" if len(first) > 70 else "")) or "new chat"
+
+
+def pb_varint(data, i):
+    """(value, next index) of the protobuf varint at `data[i]`."""
+    n = shift = 0
+    while True:
+        c = data[i]
+        i += 1
+        n |= (c & 0x7F) << shift
+        if not c & 0x80:
+            return n, i
+        shift += 7
+
+
+def pb_fields(data):
+    """[(field number, payload)] of a protobuf message: varint fields as int, length-delimited as bytes,
+    fixed fields as raw bytes. [] when the bytes are not a clean message (no schema on disk: a change in
+    Antigravity then costs the detail fields, not the row)."""
+    out, i, data = [], 0, data or b""
+    try:
+        while i < len(data):
+            key, i = pb_varint(data, i)
+            field, wire = key >> 3, key & 7
+            if wire == 0:
+                value, i = pb_varint(data, i)
+            elif wire == 2:
+                size, i = pb_varint(data, i)
+                if i + size > len(data):
+                    return []
+                value, i = data[i:i + size], i + size
+            elif wire == 1:
+                value, i = data[i:i + 8], i + 8
+            elif wire == 5:
+                value, i = data[i:i + 4], i + 4
+            else:
+                return []
+            if i > len(data):
+                return []
+            out.append((field, value))
+    except IndexError:
+        return []
+    return out
+
+
+def pb_one(fields, field):
+    """First payload of field `field`, else None."""
+    return next((v for f, v in fields if f == field), None)
+
+
+def agy_usage(blob):
+    """(model, context tokens, context window) of a gen_metadata blob, whose field 1 holds 19 = the model
+    name and 9 { 10 { 1 = prompt tokens, 4 = window } }."""
+    meta = pb_fields(pb_one(pb_fields(blob), 1))
+    model = pb_one(meta, 19)
+    usage = {f: v for f, v in pb_fields(pb_one(pb_fields(pb_one(meta, 9)), 10)) if isinstance(v, int)}
+    return (model.decode(errors="replace") if isinstance(model, bytes) else "", usage.get(1), usage.get(4))
+
+
+def agy_details(db):
+    """(model, context tokens, context window, start epoch, user turns) of a conversation db, else None.
+    The model and the prompt size come from its latest gen_metadata, the start from step 0's Timestamp
+    (field 1), and every step_type 14 row is one of the user's prompts."""
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)
+        gen = con.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1").fetchone()
+        meta = con.execute("SELECT metadata FROM steps WHERE idx = 0").fetchone()
+        turns = con.execute("SELECT count(*) FROM steps WHERE step_type = 14").fetchone()[0]
+        con.close()
+    except (sqlite3.Error, TypeError):
+        return None
+    model, ctx, window = agy_usage(gen[0] if gen else b"")
+    stamp = pb_one(pb_fields(meta[0] if meta else b""), 1)
+    ts = {f: v for f, v in pb_fields(stamp) if isinstance(v, int)} if isinstance(stamp, bytes) else {}
+    started = ts[1] + ts.get(2, 0) / 1e9 if 1 in ts else None
+    return model, ctx, window, started, turns or None
+
+
+def agy_row(kind, pid, cid, title, cwd, busy, since, folder):
+    """A row of the Antigravity CLI (`folder` antigravity-cli) or app (antigravity): its conversation db
+    beside the summaries one carries the model, prompt size, start and prompt count."""
+    model, ctx, window, started, turns = agy_details(
+        os.path.join(ANTIGRAVITY, folder, "conversations", f"{cid}.db")) or ("", None, None, None, None)
+    return Row(kind, agy_name(title), cwd, pid, busy, since, model=model, ctx=ctx, window=window,
+               started=started, turns=turns, provider="google" if model.startswith("gemini") else "")
+
+
+def agy_locks(pid):
+    """Conversation ids whose presence lock process `pid` holds open (an interactive `agy` holds one)."""
+    try:
+        paths = [os.readlink(f"/proc/{pid}/fd/{fd}") for fd in os.listdir(f"/proc/{pid}/fd")]
+    except OSError:
+        return []
+    return [m.group(1) for m in (AGY_LOCK.search(p) for p in paths) if m]
+
+
+def agy_rows():
+    """One row per interactive `agy` (Antigravity CLI): the conversation whose presence/<id>.lock it holds
+    open. The summaries' status is RUNNING/BUSY while a turn runs; not_fully_idle meanwhile a background task
+    does."""
+    db = os.path.join(ANTIGRAVITY, "antigravity-cli", "conversation_summaries.db")
+    rows = []
+    for pid, (_, tty, _, _, cmd) in procs().items():
+        args = cmd.split(b"\0")
+        if os.path.basename(args[0]) != b"agy" or tty == 0 or not same_ns(pid):
+            continue
+        ids = agy_locks(pid)
+        if not ids:
+            continue
+        found = agy_conversations(db, f"conversation_id IN ({','.join('?' * len(ids))})", ids)
+        if found:
+            cid, title, cwd, busy, since, _ = max(found, key=lambda c: c[4])
+            rows.append(agy_row("antigravity", pid, cid, title, cwd, busy, since, "antigravity-cli"))
+    return rows
+
+
+def agy_desktop_rows():
+    """Conversations of the Antigravity app touched since it started. The app's summaries db also mirrors
+    the CLI's conversations (app_data_dir 'antigravity-cli'): those are the CLI rows' business."""
+    app = electron_app(("antigravity",))
+    if not app:
+        return []
+    started = proc_start_epoch(app) or time.time()
+    db = os.path.join(ANTIGRAVITY, "antigravity", "conversation_summaries.db")
+    return [agy_row("antigravity-desktop", app, cid, title, cwd, busy, since, "antigravity")
+            for cid, title, cwd, busy, since, _ in agy_conversations(db, "app_data_dir = 'antigravity'")
+            if since >= started - 5]
+
+
 def all_rows():
     with collecting():
         rows = (claude_rows() + hermes_rows() + hermes_desktop_rows() + opencode_rows()
-                + codex_rows() + codex_desktop_rows())
+                + codex_rows() + codex_desktop_rows() + agy_rows() + agy_desktop_rows())
     apply_cache_rules(rows)
     rows.sort(key=lambda r: (not r.busy, not r.waiting, r.age))  # busy, waiting, then freshest
     return rows
@@ -2751,7 +2932,7 @@ def run_gui(args):
     theme = Gtk.IconTheme.get_default()
     # One logo per product; CLI rows get a ">_" badge, desktop-app rows don't.
     icons = {"claude": "claude-desktop", "hermes": "hermes",  # hermes = Nous girl
-             "opencode": "ai.opencode.desktop", "codex": "chatgpt"}
+             "opencode": "ai.opencode.desktop", "codex": "chatgpt", "antigravity": "antigravity"}
 
     def spark_area(vals):
         """The timeline as thin bars, drawn in the colour of the theme's .chart class."""
@@ -2785,7 +2966,8 @@ def run_gui(args):
             icon = Gtk.Image.new_from_icon_name(icons[product], Gtk.IconSize.DND)
             icon.set_pixel_size(px)
         else:
-            icon = Gtk.Label(label=product[0].upper())
+            # .name carries the theme's text colour: a bare label was invisible on the light themes
+            icon = css_class(Gtk.Label(label=product[0].upper()), "name")
         box = Gtk.Overlay()
         box.add(icon)
         box.set_size_request(px + 6, px + 4)

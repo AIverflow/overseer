@@ -1,6 +1,6 @@
 # Overseer
 
-A small always-on-top window that lists your running AI coding sessions (Claude Code, Codex, OpenCode, Hermes), shows which one is working, which one waits for you, and which one is about to lose its prompt cache. Click a row to jump to its terminal or app window.
+A small always-on-top window that lists your running AI coding sessions (Claude Code, Codex, OpenCode, Hermes, Antigravity), shows which one is working, which one waits for you, and which one is about to lose its prompt cache. Click a row to jump to its terminal or app window.
 
 ![Overseer, dark theme](docs/screenshot-dark.png)
 
@@ -101,8 +101,9 @@ A desktop app shows one window for all its sessions, so a click opens the right 
 | Claude desktop (Code tab) | opens the right session | `claude://code/continue?session=local_<id>` | 5.11492.5 |
 | ChatGPT desktop (Codex) | opens the right thread | `codex://threads/<id>` | 26.1117.31558 |
 | Hermes desktop | opens the right conversation | `hermes://open/<session id>`, handed to the running app by starting its binary again (it registers no link handler on Linux) | v0.23.5 |
+| Antigravity app | raises its window | `antigravity://open` takes a prompt, not a conversation, so no per-session link yet | not tested |
 
-All three are tested on Linux (Ubuntu 24.04). Any other app raises its window only. Your app has a deep link we do not use, or you tested on another app version or OS: a PR is welcome. Set `url=` on its row (see `codex_row`) and say in the PR which app version you tested.
+The first three are tested on Linux (Ubuntu 24.04). Any other app raises its window only. Your app has a deep link we do not use, or you tested on another app version or OS: a PR is welcome. Set `url=` on its row (see `codex_row`) and say in the PR which app version you tested.
 
 ## Use
 
@@ -113,7 +114,7 @@ python3 overseer.py --next    # focus the session to handle next, then exit
 python3 overseer.py --help    # all options
 ```
 
-An empty board (or an empty `--list`) means no session is running: start Claude Code, Codex, OpenCode or a Hermes CLI and its row appears within the refresh period. Servers and gateways (`hermes gateway`, `opencode serve`) are not sessions and are not listed.
+An empty board (or an empty `--list`) means no session is running: start Claude Code, Codex, OpenCode, a Hermes CLI or Antigravity (`agy` or its app) and its row appears within the refresh period. Servers and gateways (`hermes gateway`, `opencode serve`) are not sessions and are not listed.
 
 ### What a row shows
 
@@ -225,8 +226,9 @@ ttl = 240   # minutes (example value)
 | Codex | CLI sessions, the ChatGPT desktop app |
 | OpenCode | TUI sessions |
 | Hermes | CLI sessions (profile and title), the Hermes desktop app |
+| Antigravity | CLI sessions (`agy`), the Antigravity desktop app |
 
-Config folders follow each tool's own variable when it is set in the environment that starts Overseer: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `HERMES_HOME`, `XDG_DATA_HOME` (OpenCode). Otherwise the defaults (`~/.claude`, `~/.codex`, `~/.hermes`, `~/.local/share/opencode`).
+Config folders follow each tool's own variable when it is set in the environment that starts Overseer: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `HERMES_HOME`, `XDG_DATA_HOME` (OpenCode), `ANTIGRAVITY_HOME` (Antigravity). Otherwise the defaults (`~/.claude`, `~/.codex`, `~/.hermes`, `~/.local/share/opencode`, `~/.gemini`).
 
 ## Limits: when it does not work
 
