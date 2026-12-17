@@ -1,206 +1,193 @@
 # Overseer
 
-A small always-on-top window that lists your running AI coding sessions (Claude Code, Codex, OpenCode, Hermes, Antigravity), shows which one is working, which one waits for you, and which one is about to lose its prompt cache. Click a row to jump to its terminal or app window.
+A small always-on-top window that lists your running AI coding sessions, shows which one is working, which one waits for you, and how long each one has been idle. Click a row to jump to its terminal tab or app window. Linux only.
 
-![Overseer, dark theme](docs/screenshot-dark.png)
+<img src="docs/explainer.png" width="800" alt="What Overseer does: one small board for every AI coding session you have running">
 
-**Read-only for your sessions.** Overseer only reads the files and processes the tools already leave on disk. It never sends input to a session, sends no prompt and makes no network call. To find a GNOME Terminal tab it changes that tab's title for a fraction of a second, then restores it. It changes three things: the focus (a click brings another window or tab to the front), its own settings files, and, only if you pick **Close session…** and confirm, it stops that CLI session with SIGTERM. The files it writes are listed in [Files Overseer writes](#files-overseer-writes).
+**Read-only\*.** Overseer only reads what the tools already leave on disk: it never types into a session, sends no prompt and makes no network call. The real window: [Screenshots](#screenshots).
+
+\* One exception, in GNOME Terminal: see [GNOME and Wayland](#gnome-and-wayland).
+
+## Supported tools
+
+| Tool | What is listed | A click opens |
+|---|---|---|
+| Claude Code | CLI sessions, background sessions, the Code tab of the Claude desktop app | its terminal; in the app, the right session |
+| Codex | CLI sessions, the ChatGPT desktop app | its terminal; in the app, the right thread |
+| OpenCode | TUI sessions | its terminal |
+| Hermes | CLI sessions (profile and title), the Hermes desktop app | its terminal; in the app, the right conversation |
+| Antigravity | CLI sessions (`agy`), the Antigravity desktop app | its terminal; the app window |
+
+Which tab of which terminal comes up: [Clicks](#clicks-terminals-and-apps).
 
 ## Install
-Python 3.10 or newer; the config file needs 3.11 (on 3.10 the defaults apply).
 
-Linux only, with a desktop (GTK 3). Tested on Ubuntu with X11 and with GNOME 46 on Wayland. The GNOME extension declares GNOME 45 to 51; only 46 was tried, and below 45 it cannot load.
+Linux with a desktop (GTK 3), Python 3.10 or newer (the config file needs 3.11).
+
 ```bash
 sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-atspi-2.0 xdotool x11-utils libglib2.0-bin xdg-utils libnotify-bin git
 git clone https://github.com/AIverflow/overseer.git
 cd overseer
 python3 overseer.py
 ```
-No pip package, no other dependency. Without one of the helper tools the board still runs: a click on a row says which package is missing.
 
-### Wayland
-- **Always on top.** A native Wayland window cannot stay above the others, so Overseer restarts itself on XWayland when it starts on Wayland. `OVERSEER_BACKEND=wayland` stays native (the board then drops behind other windows).
-- **Click to focus.** Wayland lets no application raise another's window. On GNOME, install the extension in `gnome-extension/`; it raises the window from inside the Shell.
-```bash
-cp -r gnome-extension ~/.local/share/gnome-shell/extensions/overseer-focus@aiverflow.github.io
-# log out and back in (a Shell extension cannot be loaded in a running Wayland session), then:
-gnome-extensions enable overseer-focus@aiverflow.github.io
-```
-Without the extension a click on a native Wayland window says what to install. The extension answers on `io.github.aiverflow.OverseerFocus` (and `org.overseer.Focus` for older installs). XWayland windows (xterm, older Electron apps) are raised with `xdotool`. On KDE the click needs `kdotool`; on sway `swaymsg`; on Hyprland `hyprctl`.
+The first three packages are the board; the others make clicks and notifications work. Without one of them the board still runs, and a click says which package is missing. On GNOME Wayland, add one small extension: [GNOME and Wayland](#gnome-and-wayland).
 
-When one process owns several windows, a pid does not say which to raise:
-- **kitty**: the window number kitty reports for the tab is used.
-- **GNOME Terminal**: the right tab is found and selected, then its window raised (no tmux needed); see [Terminals](#terminals-what-a-click-can-select).
-- **VS Code** (and forks): the window titled with the session's folder, or its closest parent.
-- **Anything else**: right-click the row > **Window of this terminal ▸** (or **Next window of this terminal**); the choice is kept per tab in `state.json`.
+To start it with your session, add `python3 /path/to/overseer/overseer.py` to your desktop's startup applications.
 
-The title bar says which window came up: `ok (win 2/3)`, or `win 2/3, no tab` when its tab could not be switched.
+## Where to read next
 
-### kitty
-kitty needs its remote control on, in `~/.config/kitty/kitty.conf` (then restart kitty):
+- [Reading the board](#reading-the-board): colours, signs, timers, mouse, minimal mode
+- [Clicks: terminals and apps](#clicks-terminals-and-apps): what a click selects, kitty setup, adding your terminal
+- [GNOME and Wayland](#gnome-and-wayland): the extension, staying on top, GNOME Terminal tabs
+- [Config](#config): colours, fields, hiding idle sessions, prompt cache rules
+- [Limits](#limits): what does not work
+- [Account limits bar](#account-limits-bar-optional): your Claude 5 h and weekly usage in the title bar
+- [Command line](#command-line): `--list` and the options
+- [Files and uninstall](#files-and-uninstall)
+
+## Reading the board
+
+An empty board means no session is running: start one and its row appears within 10 s. Servers and gateways (`hermes gateway`, `opencode serve`) are not sessions and are not listed.
+
+Each row: the **timer** on the left; then the session name, the share of the last 30 min spent working, the uptime and the model, provider first (`anth opus-5-5`). Below: folder and git branch, memory, turns, context size, and a 30-min timeline of the context.
+
+| Colour / sign | Meaning |
+|---|---|
+| blue `busy` | the agent is working |
+| green → yellow → red → brown | idle time: yellow at 5 min, red at 1 h, then darker |
+| purple `?` | the agent waits for you; click the `?` to see what for |
+| yellow `⚠` | an API error in the last 30 min; click it to read it |
+
+A desktop notification pops up when a session finishes or starts waiting for you.
+
+**Timer modes** (right-click > Timer): `age`, the default, shows the idle time. `countdown` and `underline` show an estimate of the prompt cache left (`●` warm, `○` cold, italic = no data). It is only an estimate, see [Prompt cache](#prompt-cache).
+
+**Mouse:**
+
+- Click a row: its terminal tab, pane or app window comes to the front.
+- Right-click a row: hide it until its process ends; name the window of its terminal; **Close session…** (CLI rows only: it asks, then sends SIGTERM).
+- Right-click the list: Minimal, Theme, Timer, Edit config…, Show hidden sessions.
+- **◐** picks one of 8 themes, **▭** switches to minimal mode (one line per session). Ctrl+wheel or Ctrl +/-/0 zooms.
+
+Every choice made by clicking is kept across restarts.
+
+## Clicks: terminals and apps
+
+A click can select a tab only in a terminal that says which process runs in which tab:
+
+| Where the session runs | What a click does | Needs |
+|---|---|---|
+| tmux, in any terminal | selects the window and pane, raises the window | `tmux` |
+| kitty | selects the tab, raises the window | remote control on, see below |
+| herdr | selects the pane | nothing |
+| Konsole | selects the tab, raises the window | `gdbus` |
+| GNOME Terminal | selects the tab, raises the window | see [GNOME and Wayland](#gnome-and-wayland) |
+| any other terminal | raises the window only | a PR, see below |
+
+GNOME Terminal, tmux and kitty are what we run and test. Everywhere else the click raises the window and the title bar says `window only, no tab`.
+
+**kitty** needs its remote control on, in `~/.config/kitty/kitty.conf` (then restart kitty):
+
 ```conf
 allow_remote_control socket-only
 listen_on unix:/tmp/kitty-{kitty_pid}
 ```
+
 Without those two lines a click only raises the window and the title bar says `needs kitty r-c`.
 
-Start it with your session (optional): create `~/.config/autostart/overseer.desktop`, with the real path of your clone:
-```ini
-[Desktop Entry]
-Type=Application
-Name=Overseer
-Exec=python3 /path/to/overseer/overseer.py
-X-GNOME-Autostart-enabled=true
-```
+**One terminal, several windows.** kitty says which window holds the tab. VS Code (and its forks) windows are told apart by the folder in their title. For anything else, right-click the row > **Window of this terminal ▸** once: the choice is kept per tab. The title bar says which window came up: `ok (win 2/3)`.
 
-## Terminals: what a click can select
-Overseer can only select the tab or pane of a terminal that publishes a way to map a process to its tab. That is a short list, so here is exactly what is covered:
-| Where the session runs | What a click does | What it needs |
-|---|---|---|
-| tmux, in any terminal | selects the right window and pane, then raises the window | `tmux`; zellij is not wired (see [Adding your terminal](#adding-your-terminal-prs-welcome)) |
-| kitty | selects the right tab, then raises the window | remote control on (see [kitty](#kitty) above) |
-| herdr | selects the right pane | nothing |
-| Konsole | selects the right tab, then raises the window | `gdbus` |
-| GNOME Terminal | selects the right tab and raises its window (tab found by a temporary mark in its title, selected through the accessibility bus; works on Wayland and X11, VTE terminals only) | `gir1.2-atspi-2.0`, already on an Ubuntu desktop; tmux inside it also selects the pane |
-| Any other terminal | raises the window only | a PR, see below |
-This is the deliberate boundary of the project: **GNOME Terminal + tmux + kitty** are what we run and test. Everything else raises the window only and never claims more: the title bar says `window only, no tab`.
+**Desktop apps** show one window for all their sessions; a click opens the right one when the app has a link for it:
+
+| App | A click | Link | Tested on |
+|---|---|---|---|
+| Claude desktop (Code tab) | opens the session | `claude://code/continue?session=local_<id>` | 5.11492.5 |
+| ChatGPT desktop (Codex) | opens the thread | `codex://threads/<id>` | 26.1117.31558 |
+| Hermes desktop | opens the conversation | `hermes://open/<session id>`, passed to the running app by starting its binary again | v0.23.5 |
+| Antigravity | raises its window | no per-conversation link yet | not tested |
+
+Tested on Ubuntu 24.04. Any other app: its window comes up. Another app version, or a link we do not use: a PR is welcome (set `url=` on its row, see `codex_row`).
 
 ### Adding your terminal (PRs welcome)
+
 A terminal can be supported when it exposes an environment variable naming its tab or pane (read from `/proc/<pid>/environ`) and a command or D-Bus call that selects it, as kitty does.
+
 In `overseer.py`: write `focus_<terminal>(pid)` next to `focus_kitty` returning `(pid_to_raise, status)` (`None` = not in that terminal; never report success when only the window came up), add its status (under 22 characters) to `STATUS_HELP`, call it in `focus_session` before `focus_konsole`, add a test class, and say which terminal version you tested.
+
 Not in yet: WezTerm (no stable release since feb 2024), zellij, foot and alacritty (no tabs: tmux covers them), GNOME Console, Ghostty and Ptyxis (no channel to select a tab).
 
-## Desktop apps: what a click opens
-A desktop app shows one window for all its sessions, so a click opens the right session only when the app has a deep link for it:
-| App | What a click does | How | Click tested on |
-|---|---|---|---|
-| Claude desktop (Code tab) | opens the right session | `claude://code/continue?session=local_<id>` | 5.11492.5 |
-| ChatGPT desktop (Codex) | opens the right thread | `codex://threads/<id>` | 26.1117.31558 |
-| Hermes desktop | opens the right conversation | `hermes://open/<session id>`, handed to the running app by starting its binary again (it registers no link handler on Linux) | v0.23.5 |
-| Antigravity app | raises its window | `antigravity://open` takes a prompt, not a conversation, so no per-session link yet | not tested |
-The first three are tested on Linux (Ubuntu 24.04). Any other app raises its window only. A deep link we do not use, or another app version: a PR is welcome (set `url=` on its row, see `codex_row`).
+## GNOME and Wayland
 
-## Use
+Everything specific to GNOME and Wayland is here.
+
+**Staying on top.** A native Wayland window cannot stay above the others, so on Wayland Overseer restarts itself on XWayland. `OVERSEER_BACKEND=wayland` keeps it native; it then drops behind other windows. With no XWayland at all, it cannot stay on top.
+
+**Clicks on Wayland.** Wayland lets no application raise another one's window. On GNOME (45 to 51; 46 tested), install the extension once:
+
 ```bash
-python3 overseer.py           # the window
-python3 overseer.py --list    # print the sessions once in the terminal, no window
-python3 overseer.py --next    # focus the session to handle next, then exit
-python3 overseer.py --help    # all options
+cp -r gnome-extension ~/.local/share/gnome-shell/extensions/overseer-focus@aiverflow.github.io
+# log out and back in, then:
+gnome-extensions enable overseer-focus@aiverflow.github.io
 ```
-An empty board (or an empty `--list`) means no session is running: start Claude Code, Codex, OpenCode, a Hermes CLI or Antigravity (`agy` or its app) and its row appears within the refresh period. Servers and gateways (`hermes gateway`, `opencode serve`) are not sessions and are not listed.
 
-### What a row shows
-- Left: the **timer pill** (see [Timer modes](#timer-modes)). Top line: name, share of the last 30 min spent working, uptime, **model pill**, sign. Bottom line: folder and git branch, memory, turns, context size, a timeline of the context over 30 min.
-- The model pill shows the provider first, short: `anth opus-5-5`. Short names: `anth` (Anthropic, always for Claude Code rows), `oai`, `or`, `deep`, `goog`; any other provider, its first 4 letters. Turn it off with `[fields] provider = false`.
-- Times have no seconds: `<1m`, `4m`, `1h05m`.
-| Colour / sign | Meaning |
-|---|---|
-| blue (`[colors] busy`) | the agent is working (the pill says `busy`) |
-| green → yellow → red → brown | idle time: fades green to yellow at 5 min (the prompt cache window), to red at 1 h, then towards brown-black. Steps set in `[colors]` |
-| purple `?` | the agent waits for you (permission prompt, question). Click it to see what for. The pill turns purple too |
-| yellow `⚠` | an API error in the last 30 min. Click it to read it |
-A desktop notification pops up when a session finishes or starts waiting for you (`--no-notify` turns it off).
+Without it, a click on a native Wayland window says what to install. Windows running on XWayland are raised with `xdotool`. On KDE the click needs `kdotool`, on sway `swaymsg`, on Hyprland `hyprctl`.
 
-### Timer modes
-The timer pill has three modes. Pick one with right-click > **Timer**; the choice is kept in `state.json`.
-| Mode | The pill shows | Colour |
-|---|---|---|
-| `age` (default) | idle time, e.g. `4m` | the idle colours above |
-| `countdown` | cache time left: `● 12m` | by time left, `[timer] countdown_steps`: red, yellow, green |
-| `underline` | idle time, with a line under it that empties as the cache runs out | the line uses the countdown colours |
+**GNOME Terminal tabs.** GNOME Terminal does not say which tab runs which process. To find it, Overseer puts a temporary mark in that tab's title, raises the window and selects the tab that bear it (through the accessibility bus, `gir1.2-atspi-2.0`, on in every GNOME session), then restores the title, all within a fraction of a second. This is the one exception to read-only: only the tab's title is touched, never what the session reads. It works on X11 and Wayland, in terminals built on VTE; tmux inside GNOME Terminal also selects the pane.
 
-| Sign | Meaning |
-|---|---|
-| `○` before the time | the prompt cache is cold. In countdown mode: `○ -3m` = cold for 3 min |
-| `●` before the time | the cache is warm (countdown mode) |
-| italic time (countdown mode) | cache lifetime unknown: no data for this session (for example local models). The tooltip says so |
-**Minimal mode** shows one line per session: timer, logo and name at the start; model pill and sign at the end (items set in `[minimal]`).
+## Config
 
-### Mouse
-- **Click a row**: brings that session's terminal tab, pane or app window to the front; this changes the focused window, on purpose. What gets selected: see [Terminals](#terminals-what-a-click-can-select) and [Desktop apps](#desktop-apps-what-a-click-opens).
-- **Right-click a row**: hide it until its process ends; **Next window of this terminal** or **Window of this terminal ▸**; **Close session…** (CLI rows only; it asks, then sends SIGTERM).
-- **Right-click anywhere in the list**: **Minimal** (on/off), **Theme ▸**, **Timer ▸** (age, countdown, underline), **Edit config…**, and **Show hidden sessions** when some are hidden.
-- **◐ button**: the theme menu (dark, light, terminal, terminal-light, crt, steampunk, cga, yacht). **▭ button**: minimal mode on/off.
+`~/.config/overseer/config.toml` is created with comments on first run (right-click > **Edit config…** opens it) and reloaded live. Colours are `#rrggbb`. A mistake shows `config error` in the title bar. Python 3.10 ignores the file.
 
-![Overseer, steampunk theme](docs/screenshot-steampunk.png) ![Overseer, yacht theme](docs/screenshot-yacht.png)
-### Options
-| Option | Default | Effect |
-|---|---|---|
-| `--warn N` | config (300) | yellow level after N s idle |
-| `--limit N` | config (3600) | red level after N s idle |
-| `--interval N` | 10 | refresh every N s |
-| `--theme NAME` | last one picked | start with this theme |
-| `--no-notify` | | no desktop notification |
-| `--no-limits` | | hide the account limits bar |
-| `--list` | | print once and exit |
-| `--next` | | focus the session waiting for you, else the one closest to losing its cache. Bind it to a keyboard shortcut |
-| `--focus PID` | | focus the terminal tab or app window of process PID and exit |
-| `--uninstall` | | list every file Overseer put on this machine, ask, then remove them. See [Files Overseer writes](#files-overseer-writes) |
-| `--yes` | | with `--uninstall`: do not ask |
-| `--help` | | show all options |
+What you type is in `config.toml`; what you pick by clicking (theme, timer, minimal, hidden sessions, windows) is kept in `state.json` next to it.
 
-### Config
-`~/.config/overseer/config.toml` (created with comments on first run; right-click > *Edit config…* opens it). Reloaded live. Colours are `#rrggbb` or `#rgb`. A config error shows `config error` in the title bar. On Python 3.10 the file is ignored.
-
-**Rule:** `config.toml` = what you type (colours, fields, rules). `state.json`, next to it = what you pick by clicking (theme, timer mode, minimal, hidden sessions, terminal windows). No setting is in both files.
 | Section | What it sets |
 |---|---|
-| `[colors]` | `steps`: `[idle minutes, colour]`, faded in between; `busy`, `waiting` (approval) colours |
-| `[fields]` | turn each field on/off: `provider` (in the model pill), model, uptime, busy, folder, branch, memory, turns, context, percent, chart. `align = "left"` or `"right"`. Columns stay aligned |
+| `[colors]` | `steps`: `[idle minutes, colour]`, faded in between; `busy`, `waiting` colours |
+| `[fields]` | each field on/off: `provider`, `model`, `uptime`, `busy`, `folder`, `branch`, `memory`, `turns`, `context`, `percent`, `chart`; `align = "left"` or `"right"` |
 | `[hide]` | `after`: hide idle sessions after N minutes (0 = never) |
-| `[minimal]` | the items of one line in minimal mode: `timer`, `logo`, `name`, `provider`, `model`, `sign` |
-| `[cache]` | `[[cache.rules]]`: the prompt-cache lifetime per model (see [Prompt cache](#prompt-cache)) |
+| `[minimal]` | what one line shows in minimal mode: `timer`, `logo`, `name`, `provider`, `model`, `sign` |
 | `[timer]` | `countdown_steps`: `[minutes of cache left, colour]` for the countdown and underline modes |
+| `[cache]` | `[[cache.rules]]`: the prompt-cache lifetime per model, see below |
 
-## Prompt cache
-The timer needs the time left on each session's prompt cache, worked out from what each tool leaves on disk:
-| Tool | Where the time left comes from | Kind |
+### Prompt cache
+
+The countdown and underline timers estimate when each session's prompt cache goes cold, from what each tool leaves on disk:
+
+| Tool | Time left comes from | Kind |
 |---|---|---|
-| Hermes (CLI and desktop) | Hermes's own prompt-cache clock in its session database | read |
-| Claude Code | the cache tier in the transcript (1 h or 5 min) counted from the last reply | read |
+| Claude Code | the cache tier in the transcript (1 h or 5 min), from the last reply | read |
+| Hermes | Hermes's prompt-cache clock in its database; Hermes can also refresh its cache on its own, which Overseer does not see yet | read, partly |
 | Codex | 30 min after the last reply | assumed |
 | OpenCode | 5 min after the last reply for Claude models, 30 min for others | assumed |
-| no data | the pill shows the idle time in italic (countdown mode) | unknown |
-**Rules override it.** A `[[cache.rules]]` block in `config.toml` sets the lifetime of the matching sessions. First match wins. `ttl` is in minutes, counted from the last reply. `model` is a regex on the model id; `provider` (optional) is a regex on the provider id (`anthropic`, `deepseek`...).
+| no data | the timer shows the idle time in italic | unknown |
+
+A `[[cache.rules]]` block overrides it for matching sessions; first match wins. `model` and `provider` (optional) are regexes; `ttl` is in minutes from the last reply:
+
 ```toml
 [[cache.rules]]
 model = "deepseek"
 provider = "^deepseek$"
-ttl = 240   # minutes (example value)
+ttl = 240
 ```
 
-## Supported tools
-| Tool | What is listed |
-|---|---|
-| Claude Code | CLI sessions, background sessions (shown in the console that displays them), the Code tab of the Claude desktop app |
-| Codex | CLI sessions, the ChatGPT desktop app |
-| OpenCode | TUI sessions |
-| Hermes | CLI sessions (profile and title), the Hermes desktop app |
-| Antigravity | CLI sessions (`agy`), the Antigravity desktop app |
-Config folders follow each tool's own variable when it is set in the environment that starts Overseer: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `HERMES_HOME`, `XDG_DATA_HOME` (OpenCode), `ANTIGRAVITY_HOME` (Antigravity). Otherwise the defaults (`~/.claude`, `~/.codex`, `~/.hermes`, `~/.local/share/opencode`, `~/.gemini`).
+## Limits
 
-## Limits: when it does not work
 | Case | What happens |
+|---|---|
 | Not Linux | does not run (reads `/proc`) |
-| Terminals and desktop apps | what a click selects is in [Terminals](#terminals-what-a-click-can-select) and [Desktop apps](#desktop-apps-what-a-click-opens); the rest raises the window only |
-| Wayland | needs the GNOME extension, `kdotool`, `swaymsg` or `hyprctl` to raise a window (see [Wayland](#wayland)). With no XWayland the board cannot stay above other windows |
 | Sessions inside Docker or another container | ignored |
 | "Waits for you" for Hermes and OpenCode | a guess from the last messages; can be wrong |
-| Claude background session moved to another console | followed from internal Claude files; after a Claude update the click may go to the old console |
-| Tool updates | Overseer reads files the tools do not document; a new tool version can break a row until Overseer is updated |
-| A tool's files unreadable | that tool's rows are missing and the title bar shows `<tool>: read error` (also on stderr); the others still show |
+| Prompt cache timers | estimates; Hermes's own cache refresh is not seen |
+| Claude background session moved to another console | after a Claude update, the click may go to the old console |
+| Tool updates | Overseer reads files the tools do not document; after a tool update its rows can disappear and the title bar shows `<tool>: read error` until Overseer is updated. The other tools still show |
 
 ## Account limits bar (optional)
-The title bar can show the account limits: the 5 h window, the weekly window, and the share of the week already elapsed. Without the data, the bar is simply hidden; everything else works.
 
-Overseer reads `~/.cache/overseer/limits.json`:
-```json
-{"updated": 1795100000.0, "rate_limits": {"five_hour": {"used_percentage": 37, "resets_at": 1795139400},
-  "seven_day": {"used_percentage": 63, "resets_at": 1795345200}}}
-```
-Nothing writes that file by default; each tool has to share its numbers.
+The title bar can show your Claude account limits: the 5 h window, the weekly window, and the share of the week already gone. Without data, the bar is hidden.
 
-**Claude Code:** only gives the limits to the status line script. Add this near the top of `~/.claude/statusline.sh`, right after the script reads stdin into `$input`:
+Claude Code only gives these numbers to its status line script. Add this to `~/.claude/statusline.sh`, right after the script reads stdin into `$input` (needs `jq`):
+
 ```bash
 if echo "$input" | jq -e '.rate_limits' >/dev/null 2>&1; then
   mkdir -p ~/.cache/overseer
@@ -208,29 +195,65 @@ if echo "$input" | jq -e '.rate_limits' >/dev/null 2>&1; then
     && mv ~/.cache/overseer/limits.json.tmp ~/.cache/overseer/limits.json
 fi
 ```
-Needs `jq`. Turn it off: delete those lines, or start with `--no-limits`. The file refreshes only while a Claude session redraws its status line; percentages older than 10 min show "as of Xm ago".
 
-**OpenAI / Codex:** not supported yet (no status line script to hook; Overseer does not read the limits Codex logs in its session files).
+The file refreshes while a Claude session redraws its status line; numbers older than 10 min say "as of Xm ago". Turn it off: delete those lines, or start with `--no-limits`. Codex: not supported yet.
 
-## Files Overseer writes
+## Command line
+
+`python3 overseer.py --list` prints the sessions once, with no window: handy for scripts, agents and bug reports.
+
+| Option | Default | Effect |
+|---|---|---|
+| `--list` | | print the sessions once and exit |
+| `--theme NAME` | last one picked | start with this theme |
+| `--interval N` | 10 | refresh every N s |
+| `--warn N` / `--limit N` | config (300 / 3600) | yellow / red level after N s idle |
+| `--no-notify` | | no desktop notification |
+| `--no-limits` | | hide the account limits bar |
+| `--next` | | focus the session waiting for you, else the one closest to losing its cache, and exit |
+| `--focus PID` | | focus the terminal tab or app window of process PID and exit |
+| `--uninstall` | | list every file Overseer put on this machine, ask, then remove them |
+| `--yes` | | with `--uninstall`: do not ask |
+| `--help` | | all options |
+
+## Files and uninstall
+
 | What | Where | Written by | `--uninstall` removes it |
 |---|---|---|---|
-| config | `~/.config/overseer/config.toml` | Overseer writes the commented template on first run; you edit it | yes, the whole folder |
+| config | `~/.config/overseer/config.toml` | Overseer (template on first run), then you | yes, the whole folder |
 | saved choices | `~/.config/overseer/state.json` | Overseer, on each click | yes, with the folder |
 | cache: art | `~/.cache/overseer/art/` | Overseer, at each start (theme textures) | yes, the whole cache folder |
-| cache: limits | `~/.cache/overseer/limits.json` | your status line script (see [Account limits bar](#account-limits-bar-optional)) | yes, with the cache folder |
-| autostart | `~/.config/autostart/overseer.desktop` | you, from the README | only if its `Exec=` line runs `overseer.py` |
-| GNOME focus extension | `~/.local/share/gnome-shell/extensions/overseer-focus@aiverflow.github.io/` (`overseer-focus@theo/` for installs made before the rename) | you, from the README | yes, after disabling it |
-| status line lines | `~/.claude/statusline.sh` | you, from the README | no: it prints a hint |
+| cache: limits | `~/.cache/overseer/limits.json` | your status line script | yes, with the cache folder |
+| autostart | `~/.config/autostart/overseer.desktop` | you | only if its `Exec=` line runs `overseer.py` |
+| GNOME extension | `~/.local/share/gnome-shell/extensions/overseer-focus@aiverflow.github.io/` (or `overseer-focus@theo/`, its old name) | you | yes, after disabling it |
+| status line lines | `~/.claude/statusline.sh` | you | no: it prints a hint |
 | the clone | the folder with `overseer.py` | you | no: it prints the path |
-If `OVERSEER_CONFIG` is set to a config file, its folder is the config folder. If that folder is not named `overseer`, `--uninstall` removes only `config.toml` and `state.json` in it.
 
-**Remove everything:**
+With `OVERSEER_CONFIG` set to a config file, its folder is the config folder; if that folder is not named `overseer`, `--uninstall` removes only `config.toml` and `state.json` in it.
+
 ```bash
 python3 overseer.py --uninstall        # lists what exists, asks first
 python3 overseer.py --uninstall --yes  # no question
 ```
+
 Close Overseer first; remove the status line lines and the clone yourself, as the hints say.
 
+## Screenshots
+
+The board on invented sessions (`docs/demo.py`), dark theme:
+
+<img src="docs/screenshot-dark.png" width="760" alt="Overseer, dark theme: eight sessions across Claude Code, Codex, OpenCode and Hermes, busy, waiting and idle">
+
+Minimal mode, one line per session:
+
+<img src="docs/screenshot-minimal.png" width="440" alt="Overseer in minimal mode: one line per session">
+
+Themes terminal-light and crt:
+
+<img src="docs/screenshot-light.png" width="760" alt="Overseer, terminal-light theme">
+
+<img src="docs/screenshot-crt.png" width="760" alt="Overseer, crt theme">
+
 ## License
+
 MIT, see `LICENSE`.
