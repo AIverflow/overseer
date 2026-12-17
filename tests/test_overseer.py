@@ -1789,6 +1789,24 @@ class TimerView(unittest.TestCase):
 
 
 class ScaleCss(unittest.TestCase):
+    def test_session_name_has_one_size_in_every_theme(self):
+        import themes
+        for label, css in [("base", themes.CSS.decode())] + list(themes.THEMES.items()):
+            for m in re.finditer(r"\.name\s*\{[^}]*?font-size:\s*(\d+)px", css):
+                self.assertEqual(m.group(1), "11", label)
+
+    def test_window_has_no_band_around_it(self):
+        import themes
+        css = themes.CSS.decode()
+        m = re.search(r"window\.solid-csd decoration \{([^}]*)\}", css)
+        self.assertIn("padding: 0", m.group(1))  # the system theme's solid decoration pads 4px and paints it
+        self.assertIn("background: none", m.group(1))
+
+    def test_light_themes_have_a_one_pixel_border(self):
+        import themes
+        for name in ("light", "terminal-light"):
+            self.assertRegex(themes.THEMES[name], r"window\.solid-csd decoration \{ border: 1px solid #")
+
     def test_scales_every_font_size(self):
         css = ".a { font-size: 12px; } .b { font-size:10px; padding: 4px; }"
         self.assertEqual(overseer.scale_css(css, 1.5), ".a { font-size: 18px; } .b { font-size: 15px; padding: 4px; }")

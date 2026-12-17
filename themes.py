@@ -48,7 +48,8 @@ CSS = b"""
 window, list { background: #0f1115; }
 /* No dark rounded band (client-side decoration shadow/border) around the window. */
 decoration, window.csd decoration, window.solid-csd decoration {
-  box-shadow: none; border: none; margin: 0; border-radius: 0; }
+  box-shadow: none; border: none; margin: 0; padding: 0; border-radius: 0; background: none; }
+window.solid-csd headerbar { margin: 0; }
 window.csd, window.csd headerbar, window.csd headerbar.titlebar { border-radius: 0; }
 headerbar {
   min-height: 26px; padding: 2px 6px; border: none; box-shadow: none;
@@ -67,7 +68,7 @@ list row, list row:hover, list row:focus { background: none; padding: 0; outline
 list row:hover .card { background: #20242c; }
 .age { font-family: "Ubuntu Sans Mono", monospace; font-weight: 700; font-size: 12px;
        padding: 2px 8px; border-radius: 9px; }
-.name { font-size: 13px; font-weight: 600; color: #f3f4f6; }
+.name { font-size: 11px; font-weight: 600; color: #f3f4f6; }
 .cwd { font-size: 11px; color: #9ca3af; }
 .plus { min-height: 18px; min-width: 18px; padding: 0 4px; font-size: 12px; color: #9ca3af;
         background: none; border: none; box-shadow: none; }
@@ -283,6 +284,7 @@ THEMES = {
     # clean minimal light mode: white and soft grey, thin lines, muted state colours
     "light": """
 window, list { background: #f7f7f8; }
+decoration, window.csd decoration, window.solid-csd decoration { border: 1px solid #a1a1aa; }
 headerbar { background: #f7f7f8; border-bottom: 1px solid #e4e4e7; }
 headerbar .title { color: #18181b; } headerbar .subtitle { color: #3f3f46; opacity: 1; }
 headerbar button { color: #52525b; } headerbar button:hover { background: #ececef; }
@@ -328,6 +330,7 @@ list row:hover .card { background: #111111; }
 .age { font-size: 11px; }
 * { font-family: "Ubuntu Sans Mono", monospace; font-size: 11px; }
 window, list, list row { background: #ffffff; }
+decoration, window.csd decoration, window.solid-csd decoration { border: 1px solid #a1a1aa; }
 headerbar { background: #ffffff; border: none; box-shadow: none; }
 headerbar .title { color: #202020; } headerbar .subtitle { color: #202020; }
 headerbar button { color: #707070; } headerbar button:hover { background: #e8e8e8; }
@@ -404,7 +407,7 @@ list row:hover .card {
     linear-gradient(to bottom, rgba(255,255,255,0.11), rgba(255,255,255,0.04) 40%, rgba(0,0,0,0.15)),
     url("@ART@/steel.svg");
   box-shadow: inset 0 0 0 1px rgba(226,186,110,0.65), 0 2px 4px rgba(0,0,0,0.8); }
-.name { font-size: 14px; color: #fff6e0; font-weight: 700; text-shadow: 0 1px 2px #000000; }
+.name { font-size: 11px; color: #fff6e0; font-weight: 700; text-shadow: 0 1px 2px #000000; }
 .cwd { font-size: 12px; color: #eadcc0; text-shadow: 0 1px 1px #000000; }
 .chart { color: #f0c46a; }
 .plus { color: #c9a15a; } .plus:hover { background: rgba(226,191,124,0.15); }
@@ -490,7 +493,7 @@ list row:hover .card { background-image: linear-gradient(to bottom, #12325a, #12
                                          linear-gradient(to bottom, #ffffff, #ffffff 45%, #f0f4f7 52%, #fbfcfd);
         box-shadow: inset 0 1px 0 #ffffff, inset 0 0 6px rgba(120,150,185,0.35),
                     0 0 12px rgba(255,240,210,0.95), 0 2px 6px rgba(50,22,4,0.55); }
-.name { font-size: 14px; color: #0b1a2c; font-weight: 700; }
+.name { font-size: 11px; color: #0b1a2c; font-weight: 700; }
 .cwd { font-size: 12px; color: #2c3a4a; }
 .chart { color: #a4561c; }
 .plus { color: #2c3a4a; } .plus:hover { background: rgba(11,26,44,0.08); }
