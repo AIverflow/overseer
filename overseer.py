@@ -52,6 +52,8 @@ from themes import (
 )
 
 HOME = os.path.expanduser("~")
+__version__ = "0.2.0"
+ICON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "overseer.svg")  # window / taskbar icon
 # Data dirs of the watched tools: the tool's env variable if set, else its default. The overseer reads ITS OWN
 # environment, so it only follows a variable that is set in the session that launched it (not one set in a
 # tool's own session).
@@ -657,8 +659,9 @@ def hermes_desktop_rows():
     """Open conversations of the Hermes desktop app (only while the app runs).
 
     Sessions live in the active profile's state.db with created_source 'desktop' (legacy: source
-    'desktop'/'gui'); the app closes them (ended_at) when its websocket drops, so ended_at IS NULL
-    means open. Sessions untouched since before the app started are ignored (stale)."""
+    'desktop'/'gui'); ended_at IS NULL means open. A session no window watched for 5 minutes is stamped
+    ended 'ws_orphan_reap' (or 'agent_close') yet reopened by its next message, so it still counts as open.
+    Sessions untouched since before the app started are ignored (stale)."""
     app = electron_app(("Hermes", "hermes-desktop"))
     if not app:
         return []
@@ -673,7 +676,8 @@ def hermes_desktop_rows():
             for sid, title, model, cwd, act, mc, t0 in con.execute(
                     "SELECT id, title, model, cwd, COALESCE(last_activity_at, started_at), model_config, "
                     "started_at FROM sessions "
-                    "WHERE ended_at IS NULL AND archived = 0 AND hidden = 0 "
+                    "WHERE (ended_at IS NULL OR end_reason IN ('ws_orphan_reap', 'agent_close')) "
+                    "AND archived = 0 AND hidden = 0 "
                     "AND (created_source = 'desktop' OR source IN ('desktop', 'gui'))").fetchall():
                 m = con.execute("SELECT timestamp, role, tool_calls FROM messages WHERE session_id = ? "
                                 "ORDER BY timestamp DESC LIMIT 1", (sid,)).fetchone()
@@ -2960,6 +2964,10 @@ def run_gui(args):
         mini_css.load_from_data(scale_css(MINIMAL_CSS, zoom[0]))
 
     load_css()
+    try:  # taskbar / Alt-Tab icon, also for the settings dialog; a missing file only costs the icon
+        Gtk.Window.set_default_icon_from_file(ICON)
+    except GLib.Error:
+        pass
     win = Gtk.Window(title="Overseer")
     timer_mode = [load_state().get("timer", "age")]  # age / countdown / underline; right-click > Timer
     if timer_mode[0] not in TIMER_MODES:
@@ -3190,17 +3198,20 @@ def run_gui(args):
         cw, cl = thresholds(cfg)  # live: a flag wins, else the config as it is now
         warn_s, limit_s = args.cli_warn or cw, args.cli_limit or cl
         left = f["align"] == "left"
-        # memory, turns, context: each as wide as its longest text on the board, so the cells line up and sit
-        # against the chart (a fixed width left a gap wherever the context has no window size)
-        part_w = [max((len(r.parts[i]) for r in rows), default=0) for i in range(3)]
+        # busy, up, memory, turns, context: each column as wide as its widest text on the board, measured in
+        # pixels (one SizeGroup per column), so the cells line up and sit against the chart. A width in
+        # characters cut "412 MB" to "412 …" in proportional fonts: digits are wider than GTK's average char.
+        groups = {}
 
-        def column(box, widget, chars, end_side):
+        def column(box, widget, chars, end_side, group=None):
             """A fixed-width cell: the same field lines up on every row, whatever is turned off."""
-            if chars:
+            if group is not None:
+                groups.setdefault(group, Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)).add_widget(widget)
+            elif chars:
                 widget.set_width_chars(chars)
                 widget.set_max_width_chars(chars)
                 widget.set_ellipsize(3)
-                widget.set_xalign(1 if end_side else 0)
+            widget.set_xalign(1 if end_side else 0)
             (box.pack_end if end_side else box.pack_start)(widget, False, False, 0)
 
         for r in rows:
@@ -3231,16 +3242,19 @@ def run_gui(args):
                 top.pack_start(name, not left, not left, 0)
                 th = cur_theme[0]
                 up_sec = time.time() - r.started if r.started else 0
-                cells = []  # (widget, width) from the name outwards: busy, up, model
+                cells = []  # (widget, column, markup) from the name outwards: busy, up, model
                 if f["busy"]:
-                    cells.append((Gtk.Label(), 9, heat_percents(r.share, th) if r.share else ""))
+                    cells.append((Gtk.Label(), "busy", heat_percents(r.share, th) if r.share else ""))
                 if f["uptime"]:
-                    cells.append((Gtk.Label(), 9, heat("up " + fmt_age(up_sec), up_sec / RED_UP, th) if r.started else ""))
-                if f["model"]:  # the pill: short provider then model, "anth opus-5-5"
-                    cells.append((Gtk.Label(), 18, escape(fmt_model(r, f))))
-                for w, chars, markup in (cells if left else reversed(cells)):
-                    css_class(w, "model" if chars == 18 else "cwd").set_markup(markup)
-                    column(top, w, chars, not left)
+                    cells.append((Gtk.Label(), "up", heat("up " + fmt_age(up_sec), up_sec / RED_UP, th) if r.started else ""))
+                if f["model"]:  # the pill: short provider then model, "anth opus-5-5"; a long model is cut at 18
+                    cells.append((Gtk.Label(), "model", escape(fmt_model(r, f))))
+                for w, col, markup in (cells if left else reversed(cells)):
+                    css_class(w, "model" if col == "model" else "cwd").set_markup(markup)
+                    if col == "model":
+                        column(top, w, 18, not left)
+                    else:
+                        column(top, w, 0, not left, col)
                 if recent_error(r) or r.waiting:  # sign: ⚠ error, ? waits for you; click to show / hide
                     warn = css_class(Gtk.Button(label="⚠" if recent_error(r) else "?"), "plus",
                                      "err" if recent_error(r) else "ask")
@@ -3258,11 +3272,11 @@ def run_gui(args):
                 if f["chart"]:
                     bottom.pack_end(spark_area(r.spark), False, False, 0)  # rightmost: all charts line up
                 shades = {fmt_ctx(r, f["percent"]): (r.ctx or 0) / RED_CTX, f"{r.turns} turns": (r.turns or 0) / RED_TURNS}
-                cells = [(p, w) for p, w, on in zip(r.parts, part_w, (f["memory"], f["turns"], f["context"])) if on]
-                for p, chars in (cells if left else reversed(cells)):
+                cells = [(p, i) for i, (p, on) in enumerate(zip(r.parts, (f["memory"], f["turns"], f["context"]))) if on]
+                for p, col in (cells if left else reversed(cells)):
                     label = css_class(Gtk.Label(), "cwd")
                     label.set_markup(heat(p, shades[p], th) if p in shades and p else escape(p))
-                    column(bottom, label, chars, not left)
+                    column(bottom, label, 0, not left, col)
                 text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
                 text.pack_start(top, False, False, 0)
                 text.pack_start(bottom, False, False, 0)
@@ -3605,6 +3619,7 @@ def next_row(rows, limit, now=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"overseer {__version__}")
     ap.add_argument("--warn", type=int, default=0, help="yellow after N s idle (default: config, 300)")
     ap.add_argument("--limit", type=int, default=0, help="red after N s idle (default: config, 3600)")
     ap.add_argument("--interval", type=int, default=10, help="refresh period in s (default 10)")

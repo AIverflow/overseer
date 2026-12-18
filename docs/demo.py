@@ -94,7 +94,7 @@ def main():
     ap.add_argument("--minimal", action="store_true", help="one line per session")
     ap.add_argument("--zoom", type=float, default=1.0)
     ap.add_argument("--width", type=int, default=660, help="window width before zoom (the board's own: 540)")
-    ap.add_argument("--mini-width", type=int, default=440, help="the same in minimal mode (the board's own: 300)")
+    ap.add_argument("--mini-width", type=int, default=520, help="the same in minimal mode (the board's own: 300)")
     ap.add_argument("--shot", metavar="PNG", help="save the window as a PNG after it is drawn, then quit")
     ap.add_argument("--gtk-theme", help="with --shot: GTK theme (your desktop's, under xvfb-run)")
     ap.add_argument("--icon-theme", help="with --shot: icon theme (your desktop's, under xvfb-run)")

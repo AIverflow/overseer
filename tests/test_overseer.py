@@ -577,6 +577,41 @@ class HermesSessions(unittest.TestCase):
         self.assertNotIn("cron1", overseer.hermes_assign(self.db, [(7, self.t + 1, "/elsewhere")]).values())
 
 
+class HermesDesktop(unittest.TestCase):
+    """Conversations of the Hermes desktop app, read from each profile's state.db."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        os.makedirs(os.path.join(self.tmp.name, "profiles", "def"))
+        self.t = time.time()
+        con = sqlite3.connect(os.path.join(self.tmp.name, "profiles", "def", "state.db"))
+        con.execute("CREATE TABLE sessions (id TEXT, source TEXT, created_source TEXT, title TEXT, model TEXT, "
+                    "cwd TEXT, started_at REAL, last_activity_at REAL, model_config TEXT, ended_at REAL, "
+                    "end_reason TEXT, archived INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0)")
+        con.execute("CREATE TABLE messages (session_id TEXT, timestamp REAL, role TEXT, tool_calls TEXT)")
+        for sid, ended, reason in (("open", None, None),
+                                   ("reaped", self.t - 60, "ws_orphan_reap"),
+                                   ("closed", self.t - 60, "cli_close"),
+                                   ("superseded", self.t - 60, "superseded_by_resume")):
+            con.execute("INSERT INTO sessions (id, source, created_source, title, started_at, ended_at, end_reason) "
+                        "VALUES (?, 'local', 'desktop', ?, ?, ?, ?)", (sid, sid, self.t - 900, ended, reason))
+            con.execute("INSERT INTO messages VALUES (?, ?, 'assistant', NULL)", (sid, self.t - 420))
+        con.commit()
+        con.close()
+
+    def rows(self):
+        with mock.patch.object(overseer, "HERMES_DIR", self.tmp.name), \
+                mock.patch.object(overseer, "electron_app", return_value=77), \
+                mock.patch.object(overseer, "proc_start_epoch", return_value=self.t - 3600):
+            return overseer.hermes_desktop_rows()
+
+    def test_a_session_left_without_viewer_stays_on_the_board(self):
+        """After 5 minutes with no window on it, Hermes stamps a desktop session ended 'ws_orphan_reap',
+        and reopens it at the next message: it is still open for the user, the row must not blink out."""
+        self.assertEqual(sorted(r.name for r in self.rows()), ["def · open", "def · reaped"])
+
+
 class Wayland(unittest.TestCase):
     """Session detection, the XWayland re-exec, and the window raiser: no display server is touched."""
 
@@ -2009,6 +2044,37 @@ class Antigravity(unittest.TestCase):
         self.assertEqual(overseer.agy_usage(self.pb(1, self.pb(19, b"claude-opus-5") + self.pb(9, self.pb(10, self.pb(1, 5) + self.pb(4, 100))))),
                          ("claude-opus-5", 5, 100))
         self.assertEqual(overseer.agy_usage(b"\xff\xff\xff"), ("", None, None))
+
+
+class Version(unittest.TestCase):
+    def test_version_flag_prints_the_version_and_exits(self):
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["overseer.py", "--version"]), \
+                mock.patch("sys.stdout", out), self.assertRaises(SystemExit) as done:
+            overseer.main()
+        self.assertEqual(done.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), f"overseer {overseer.__version__}")
+        self.assertRegex(overseer.__version__, r"^\d+\.\d+\.\d+$")
+
+
+class Icon(unittest.TestCase):
+    def test_the_icon_ships_next_to_the_script_as_a_square_svg(self):
+        import xml.etree.ElementTree as ET
+        self.assertEqual(os.path.dirname(overseer.ICON), os.path.dirname(os.path.abspath(overseer.__file__)))
+        root = ET.parse(overseer.ICON).getroot()
+        self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertEqual(root.get("viewBox"), "0 0 64 64")
+
+    def test_gtk_can_load_it_at_taskbar_size(self):
+        try:
+            import gi
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import GdkPixbuf
+        except (ImportError, ValueError):
+            self.skipTest("no gi / GdkPixbuf in this python")
+        pix = GdkPixbuf.Pixbuf.new_from_file_at_size(overseer.ICON, 16, 16)
+        self.assertEqual((pix.get_width(), pix.get_height()), (16, 16))
+
 
 if __name__ == "__main__":
     unittest.main()

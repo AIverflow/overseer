@@ -1,4 +1,4 @@
-# Overseer
+# <img src="overseer.svg" width="40" alt=""> Overseer
 
 A small always-on-top window that lists your running AI coding sessions, shows which one is working, which one waits for you, and how long each one has been idle. Click a row to jump to its terminal tab or app window. Linux only.
 
@@ -6,7 +6,7 @@ A small always-on-top window that lists your running AI coding sessions, shows w
 
 **Read-only\*.** Overseer only reads what the tools already leave on disk: it never types into a session, sends no prompt and makes no network call. The real window: [Screenshots](#screenshots).
 
-\* One exception, in GNOME Terminal: see [GNOME and Wayland](#gnome-and-wayland).
+\* Two exceptions: **Close session…** in the right-click menu stops a session (it asks first, then sends SIGTERM), and in GNOME Terminal a click briefly marks the tab's title: see [GNOME and Wayland](#gnome-and-wayland).
 
 ## Supported tools
 
@@ -17,6 +17,8 @@ A small always-on-top window that lists your running AI coding sessions, shows w
 | OpenCode | TUI sessions | its terminal |
 | Hermes | CLI sessions (profile and title), the Hermes desktop app | its terminal; in the app, the right conversation |
 | Antigravity | CLI sessions (`agy`), the Antigravity desktop app | its terminal; the app window |
+
+Your tool is missing? Ask your coding agent to add it and open a PR.
 
 Which tab of which terminal comes up: [Clicks](#clicks-terminals-and-apps).
 
@@ -45,6 +47,7 @@ To start it with your session, add `python3 /path/to/overseer/overseer.py` to yo
 - [Account limits bar](#account-limits-bar-optional): your Claude 5 h and weekly usage in the title bar
 - [Command line](#command-line): `--list` and the options
 - [Files and uninstall](#files-and-uninstall)
+- [CHANGELOG.md](CHANGELOG.md): what changed in each version
 
 ## Reading the board
 
@@ -133,7 +136,7 @@ gnome-extensions enable overseer-focus@aiverflow.github.io
 
 Without it, a click on a native Wayland window says what to install. Windows running on XWayland are raised with `xdotool`. On KDE the click needs `kdotool`, on sway `swaymsg`, on Hyprland `hyprctl`.
 
-**GNOME Terminal tabs.** GNOME Terminal does not say which tab runs which process. To find it, Overseer puts a temporary mark in that tab's title, raises the window and selects the tab that bear it (through the accessibility bus, `gir1.2-atspi-2.0`, on in every GNOME session), then restores the title, all within a fraction of a second. This is the one exception to read-only: only the tab's title is touched, never what the session reads. It works on X11 and Wayland, in terminals built on VTE; tmux inside GNOME Terminal also selects the pane.
+**GNOME Terminal tabs.** GNOME Terminal does not say which tab runs which process. To find it, Overseer puts a temporary mark in that tab's title, raises the window and selects the tab that bears it (through the accessibility bus, `gir1.2-atspi-2.0`, on in every GNOME session), then restores the title, all within a fraction of a second. This is the other exception to read-only: only the tab's title is touched, never what the session reads. It works on X11 and Wayland, in terminals built on VTE; tmux inside GNOME Terminal also selects the pane.
 
 ## Config
 
@@ -214,6 +217,7 @@ The file refreshes while a Claude session redraws its status line; numbers older
 | `--focus PID` | | focus the terminal tab or app window of process PID and exit |
 | `--uninstall` | | list every file Overseer put on this machine, ask, then remove them |
 | `--yes` | | with `--uninstall`: do not ask |
+| `--version` | | print the version |
 | `--help` | | all options |
 
 ## Files and uninstall
@@ -246,7 +250,7 @@ The board on invented sessions (`docs/demo.py`), dark theme:
 
 Minimal mode, one line per session:
 
-<img src="docs/screenshot-minimal.png" width="440" alt="Overseer in minimal mode: one line per session">
+<img src="docs/screenshot-minimal.png" width="520" alt="Overseer in minimal mode: one line per session">
 
 Themes terminal-light and crt:
 
